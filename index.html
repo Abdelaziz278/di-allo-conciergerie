@@ -712,7 +712,8 @@
         });
         var photos = null, demandesSite = [], site = [];
         if (avecPhotos) lectures.push(global.fbGetDocs(refCol('shared_photos')).then(function (s) {
-            photos = s.docs.map(function (d) { var x = d.data(); return { id: d.id, data: x.data, createdAt: x.createdAt || null }; })
+            // Les documents de voyage (clés « doc… » : passeports, billets) sont temporaires et exclus des sauvegardes.
+            photos = s.docs.filter(function (d) { return d.id.indexOf('doc') !== 0; }).map(function (d) { var x = d.data(); return { id: d.id, data: x.data, createdAt: x.createdAt || null }; })
                 .sort(function (a, b) { return a.id < b.id ? -1 : 1; });
         }));
         lectures.push(global.fbGetDocs(refCol('website_requests')).then(function (s) {
@@ -2762,6 +2763,7 @@
                               return <p className="text-[11px] mt-1 flex flex-wrap gap-1">
                                   <span className={`px-1.5 py-0.5 rounded font-bold ${conf === act.length ? 'bg-emerald-100 text-emerald-700' : sent ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>Partenaires : {conf}/{act.length} confirmé(s){sent > conf ? ` · ${sent - conf} envoyé(s)` : ''}</span>
                                   {o.fulfillment && o.fulfillment.clientConfirmation && <span className="px-1.5 py-0.5 rounded font-bold bg-emerald-100 text-emerald-700">Client confirmé</span>}
+                                  {o.fulfillment && (o.fulfillment.documents || []).length > 0 && <span className="px-1.5 py-0.5 rounded font-bold bg-slate-100 text-slate-600"><i className="ph ph-paperclip"></i> {o.fulfillment.documents.length} doc.</span>}
                               </p>;
                           })()}
                         </td>
@@ -5903,11 +5905,12 @@
             arrivalFlight: '', arrivalTime: '', departureFlight: '', departureTime: '',
             clientNotes: '', includeClientPhone: true,
             lines: {}, partnerMessages: {}, clientMessage: '', clientConfirmation: null,
+            documents: [], partnerDocs: {}, clientDocs: null,
         });
         const normalizeFulfillment = (order) => {
             const base = defaultFulfillment(order);
             const f = order.fulfillment && typeof order.fulfillment === 'object' ? order.fulfillment : {};
-            return { ...base, ...f, lines: { ...(f.lines || {}) }, partnerMessages: { ...(f.partnerMessages || {}) } };
+            return { ...base, ...f, lines: { ...(f.lines || {}) }, partnerMessages: { ...(f.partnerMessages || {}) }, documents: Array.isArray(f.documents) ? f.documents : [], partnerDocs: { ...(f.partnerDocs || {}) } };
         };
         const emptyLineState = () => ({ partnerId: '', partnerSnapshot: null, status: 'a_envoyer', time: '', place1: '', place2: '', flight: '', instructions: '', partnerRef: '', purchasePrice: '', clientInfo: '', sentAt: '', sentVia: '', confirmedAt: '' });
 
@@ -5928,7 +5931,7 @@
 
         function fulfillmentTravelers(ful) { return travelersLabel(ful.adults, ful.children, ful.childrenAges); }
 
-        function buildPartnerMessage({ partner, lines, order, client, ful, company }) {
+        function buildPartnerMessage({ partner, lines, order, client, ful, company, docs }) {
             const c = normalizeCompany(company);
             const out = [];
             out.push(`Bonjour ${partner.contactName || partner.name},`);
@@ -5947,6 +5950,7 @@
                 if (st.instructions) out.push(`  Remarques : ${st.instructions}`);
             });
             out.push('');
+            if (docs && docs.length) { out.push(`Documents joints : ${docs.map(docLabel).join(', ')}.`); out.push(''); }
             const clientName = client ? `${client.firstName || ''} ${client.lastName || ''}`.trim() : '';
             if (clientName) out.push(`Client : ${clientName}${ful.includeClientPhone && client && client.phone ? ` — ${client.phone}` : ''}`);
             const needsDriver = lines.some((l) => l.kind === 'transport' || l.kind === 'car');
@@ -5960,7 +5964,7 @@
             return out.join('\n');
         }
 
-        function buildClientConfirmationMessage({ order, client, ful, company, lines }) {
+        function buildClientConfirmationMessage({ order, client, ful, company, lines, docs }) {
             const c = normalizeCompany(company);
             const clientName = client ? `${client.firstName || ''} ${client.lastName || ''}`.trim() : '';
             const summary = buildServiceSummary({
@@ -5986,6 +5990,7 @@
                 if (st.clientInfo) st.clientInfo.split('\n').filter(Boolean).forEach((x) => out.push(`  ${x}`));
             });
             out.push('');
+            if (docs && docs.length) out.push(`Documents joints : ${docs.map(docLabel).join(', ')}.`);
             out.push(`Montant total : ${renderMoney(order.total || 0, order.currency || 'MAD')}`);
             if (ful.clientNotes && ful.clientNotes.trim()) {
                 out.push('');
@@ -6146,6 +6151,267 @@
         }
 
         // ---------- Exécution d'une commande : partenaires + confirmation client ----------
+        // ---------- Documents de voyage (billets, passeports, permis…) ----------
+        // Stockés dans Firestore comme les photos importées (shared_photos, clés « doc… », découpés en morceaux
+        // de 700 000 caractères), visibles par le seul compte administrateur, exclus des sauvegardes et du connecteur.
+        const DOC_KINDS = {
+            billet: { label: 'Billet d’avion', icon: 'ph-airplane-tilt', for: ['transport', 'voiture'] },
+            passeport: { label: 'Passeport / pièce d’identité', icon: 'ph-identification-card', for: ['hebergement', 'voiture'] },
+            permis: { label: 'Permis de conduire', icon: 'ph-car', for: ['voiture'] },
+            voucher: { label: 'Voucher / réservation', icon: 'ph-ticket', for: ['hebergement', 'activite'] },
+            autre: { label: 'Autre document', icon: 'ph-file', for: [] },
+        };
+        const DOC_MAX_BYTES = 8 * 1024 * 1024;
+        const guessDocKind = (name) => {
+            const n = cityKey(name);
+            if (/billet|ticket|boarding|embarquement|itinerai|flight|vol/.test(n)) return 'billet';
+            if (/passeport|passport|identite|cni/.test(n)) return 'passeport';
+            if (/permis|licen|driving|conduire/.test(n)) return 'permis';
+            if (/voucher|reservation|booking|confirmation/.test(n)) return 'voucher';
+            return 'autre';
+        };
+        const docLabel = (d) => `${(DOC_KINDS[d.kind] || DOC_KINDS.autre).label}${d.traveler ? ' – ' + d.traveler : ''}`;
+        const docFileName = (d) => docLabel(d).replace(/’/g, "'").replace(/[\\/:*?"<>|]+/g, '').replace(/\s+/g, ' ').trim() + (d.mime === 'application/pdf' ? '.pdf' : '.jpg');
+        const formatBytes = (n) => (n > 1024 * 1024 ? (n / 1024 / 1024).toFixed(1).replace('.', ',') + ' Mo' : Math.max(1, Math.round(n / 1024)) + ' Ko');
+
+        const DocStore = (() => {
+            const CHUNK = 700000;
+            const mem = {};
+            const pending = {};
+            const ref = (key) => window.fbDoc(window.fbDb, 'artifacts', window.fbAppId, 'public', 'data', 'shared_photos', key);
+            const ready = () => !!(window.fbDb && window.fbDoc && window.fbAuth && window.fbAuth.currentUser);
+            const put = async (dataUrl) => {
+                const id = 'doc' + offerUid();
+                mem[id] = dataUrl;
+                const parts = [];
+                for (let i = 0; i < dataUrl.length; i += CHUNK) parts.push(dataUrl.slice(i, i + CHUNK));
+                if (!ready()) return { id, chunks: parts.length, cloud: false };
+                try {
+                    for (let i = 0; i < parts.length; i++) await window.fbSetDoc(ref(`${id}_${i}`), { data: parts[i], createdAt: Date.now() });
+                    return { id, chunks: parts.length, cloud: true };
+                } catch (e) { console.error('Document non synchronisé', e); return { id, chunks: parts.length, cloud: false }; }
+            };
+            const get = (d) => {
+                if (mem[d.id]) return Promise.resolve(mem[d.id]);
+                if (!pending[d.id]) {
+                    pending[d.id] = (async () => {
+                        const start = Date.now();
+                        while (!(ready() && window.fbGetDoc) && Date.now() - start < 8000) await new Promise((r) => setTimeout(r, 250));
+                        if (!(ready() && window.fbGetDoc)) throw new Error(d.cloud === false ? 'Document enregistré sur un autre appareil uniquement' : 'Cloud indisponible');
+                        const snaps = await Promise.all(Array.from({ length: d.chunks || 1 }, (_, i) => window.fbGetDoc(ref(`${d.id}_${i}`))));
+                        if (snaps.some((s) => !s.exists())) throw new Error('Document introuvable');
+                        mem[d.id] = snaps.map((s) => s.data().data).join('');
+                        return mem[d.id];
+                    })().finally(() => setTimeout(() => { delete pending[d.id]; }, 0));
+                }
+                return pending[d.id];
+            };
+            const remove = async (d) => {
+                delete mem[d.id];
+                if (!ready()) return false;
+                await Promise.all(Array.from({ length: d.chunks || 1 }, (_, i) => {
+                    const r = ref(`${d.id}_${i}`);
+                    return (window.fbDeleteDoc ? window.fbDeleteDoc(r) : window.fbSetDoc(r, { data: '', createdAt: Date.now() })).catch((e) => console.error(e));
+                }));
+                return true;
+            };
+            return { put, get, remove, peek: (id) => mem[id] || null };
+        })();
+
+        const prepareDocFile = (file) => new Promise((resolve, reject) => {
+            const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+            const isImg = /^image\//.test(file.type);
+            if (!isPdf && !isImg) { reject(new Error(`« ${file.name} » : seuls les PDF et les images sont acceptés.`)); return; }
+            if (isPdf && file.size > DOC_MAX_BYTES) { reject(new Error(`« ${file.name} » dépasse 8 Mo.`)); return; }
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error(`Lecture impossible : ${file.name}`));
+            reader.onload = () => {
+                if (isPdf) { resolve({ dataUrl: String(reader.result).replace(/^data:[^;,]*/, 'data:application/pdf'), mime: 'application/pdf', size: file.size }); return; }
+                const img = new Image();
+                img.onerror = () => reject(new Error(`Image illisible : ${file.name}`));
+                img.onload = () => {
+                    // Lisible pour un passeport ou un permis, tout en restant léger.
+                    const scale = Math.min(1, 2200 / Math.max(img.width, img.height));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+                    const ctx = canvas.getContext('2d');
+                    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    const out = canvas.toDataURL('image/jpeg', 0.85);
+                    resolve({ dataUrl: out, mime: 'image/jpeg', size: Math.round((out.length - 23) * 0.75) });
+                };
+                img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
+        });
+        const dataUrlToFile = (dataUrl, name, mime) => {
+            const comma = dataUrl.indexOf(',');
+            const bin = atob(dataUrl.slice(comma + 1));
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            return new File([arr], name, { type: mime || dataUrl.slice(5, dataUrl.indexOf(';')) });
+        };
+        const docBlobUrl = (d) => URL.createObjectURL(dataUrlToFile(DocStore.peek(d.id), docFileName(d), d.mime));
+        const downloadDocs = async (docs) => {
+            for (const d of docs) {
+                await DocStore.get(d);
+                const url = docBlobUrl(d);
+                const a = document.createElement('a');
+                a.href = url; a.download = docFileName(d);
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 4000);
+                await new Promise((r) => setTimeout(r, 350));
+            }
+        };
+
+        // Précharge les documents (le partage doit partir immédiatement après le clic, surtout sur iPhone).
+        function useDocsReady(docs) {
+            const key = docs.map((d) => d.id).join(',');
+            const [state, setState] = useState({ ready: !docs.length, error: null, failed: [] });
+            useEffect(() => {
+                let alive = true;
+                if (!docs.length) { setState({ ready: true, error: null, failed: [] }); return; }
+                if (docs.every((d) => DocStore.peek(d.id))) { setState({ ready: true, error: null, failed: [] }); return; }
+                setState({ ready: false, error: null, failed: [] });
+                Promise.allSettled(docs.map((d) => DocStore.get(d))).then((res) => {
+                    if (!alive) return;
+                    const failed = docs.filter((_, i) => res[i].status === 'rejected');
+                    setState({ ready: failed.length === 0, error: failed.length ? res.find((r) => r.status === 'rejected').reason.message : null, failed: failed.map((d) => d.id) });
+                });
+                return () => { alive = false; };
+            }, [key]);
+            return state;
+        }
+
+        function OrderDocumentsPanel({ docs, defaultTraveler, onAdd, onPatch, onRemove, onRemoveAll, tripOver }) {
+            const loaded = useDocsReady(docs);
+            const [busy, setBusy] = useState('');
+            const [msg, setMsg] = useState('');
+            const handleFiles = async (fileList) => {
+                const files = Array.from(fileList || []);
+                if (!files.length) return;
+                setMsg('');
+                const added = [];
+                const errors = [];
+                for (let i = 0; i < files.length; i++) {
+                    const f = files[i];
+                    setBusy(`Import ${i + 1}/${files.length} : ${f.name}`);
+                    try {
+                        const prepared = await prepareDocFile(f);
+                        const stored = await DocStore.put(prepared.dataUrl);
+                        added.push({ id: stored.id, chunks: stored.chunks, cloud: stored.cloud, kind: guessDocKind(f.name), traveler: defaultTraveler || '', origName: f.name, mime: prepared.mime, size: prepared.size, addedAt: nowLabel() });
+                    } catch (e) { errors.push(e.message); }
+                }
+                setBusy('');
+                if (added.length) onAdd(added);
+                const local = added.filter((d) => !d.cloud).length;
+                setMsg([...errors, local ? `${local} document(s) enregistré(s) sur cet appareil seulement (cloud indisponible) : ils ne seront pas visibles depuis votre autre appareil.` : ''].filter(Boolean).join(' '));
+            };
+            const open = (d) => { if (!DocStore.peek(d.id)) { setMsg('Document en cours de chargement, réessayez.'); return; } window.open(docBlobUrl(d), '_blank'); };
+            return (
+                <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-3">
+                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-100 pb-2">
+                        <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-paperclip text-amber-600"></i> Documents du voyage ({docs.length})</h3>
+                        <div className="flex gap-2">
+                            <label className={`cursor-pointer text-xs font-bold px-3 py-1.5 rounded-lg ${busy ? 'bg-slate-200 text-slate-500' : 'bg-amber-500 hover:bg-amber-600 text-slate-900'}`}>
+                                <i className="ph ph-upload-simple"></i> Ajouter PDF / image
+                                <input type="file" multiple accept="application/pdf,image/*" className="hidden" disabled={!!busy} onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
+                            </label>
+                            <label className={`cursor-pointer text-xs font-bold px-3 py-1.5 rounded-lg md:hidden ${busy ? 'bg-slate-200 text-slate-500' : 'bg-slate-900 text-white'}`}>
+                                <i className="ph ph-camera"></i> Photo
+                                <input type="file" accept="image/*" capture="environment" className="hidden" disabled={!!busy} onChange={(e) => { handleFiles(e.target.files); e.target.value = ''; }} />
+                            </label>
+                        </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500">Billets d’avion, passeports, permis, vouchers… en PDF ou en photo. Visibles uniquement avec votre compte administrateur ; non inclus dans les sauvegardes ni accessibles au connecteur Claude.</p>
+                    {tripOver && docs.length > 0 && (
+                        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                            <span><i className="ph ph-shield-warning"></i> Le séjour est terminé : pensez à supprimer les documents d’identité, qui ne sont plus nécessaires.</span>
+                            <button onClick={onRemoveAll} className="font-bold underline">Tout supprimer</button>
+                        </div>
+                    )}
+                    {busy && <p className="text-xs text-amber-700 font-bold"><i className="ph ph-spinner animate-spin"></i> {busy}</p>}
+                    {msg && <p className="text-xs text-red-600">{msg}</p>}
+                    {docs.length === 0 && !busy && <p className="text-xs text-slate-400 italic">Aucun document pour cette commande.</p>}
+                    <div className="space-y-2">
+                        {docs.map((d) => {
+                            const failed = loaded.failed.includes(d.id);
+                            return (
+                                <div key={d.id} className="flex flex-col sm:flex-row sm:items-center gap-2 p-2 rounded-xl border border-slate-200 bg-slate-50">
+                                    <div className="flex items-center gap-2 flex-1 min-w-0">
+                                        <span className={`w-9 h-9 rounded-lg flex items-center justify-center text-lg shrink-0 ${d.mime === 'application/pdf' ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-600'}`}><i className={`ph ${d.mime === 'application/pdf' ? 'ph-file-pdf' : 'ph-image'}`}></i></span>
+                                        <div className="min-w-0">
+                                            <p className="text-sm font-bold truncate">{docLabel(d)}</p>
+                                            <p className="text-[11px] text-slate-500 truncate">{d.origName} · {formatBytes(d.size)} · ajouté le {d.addedAt}{d.cloud === false ? ' · cet appareil seulement' : ''}{failed ? ' · indisponible' : ''}</p>
+                                        </div>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        <select value={d.kind} onChange={(e) => onPatch(d.id, { kind: e.target.value })} className="p-1.5 border border-slate-200 rounded text-xs bg-white">
+                                            {Object.entries(DOC_KINDS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+                                        </select>
+                                        <input value={d.traveler} onChange={(e) => onPatch(d.id, { traveler: e.target.value })} placeholder="Voyageur" className="p-1.5 border border-slate-200 rounded text-xs bg-white w-28" />
+                                        <button onClick={() => open(d)} disabled={failed} title="Ouvrir" className="p-1.5 text-slate-500 hover:text-slate-900 disabled:opacity-30"><i className="ph ph-eye text-lg"></i></button>
+                                        <button onClick={() => downloadDocs([d])} disabled={failed} title="Télécharger" className="p-1.5 text-slate-500 hover:text-slate-900 disabled:opacity-30"><i className="ph ph-download-simple text-lg"></i></button>
+                                        <button onClick={() => onRemove(d)} title="Supprimer" className="p-1.5 text-red-400 hover:text-red-600"><i className="ph ph-trash text-lg"></i></button>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                    {docs.length > 1 && !tripOver && <div className="text-right"><button onClick={onRemoveAll} className="text-[11px] text-slate-400 hover:text-red-600 underline">Supprimer tous les documents</button></div>}
+                </div>
+            );
+        }
+
+        function DocAttachPicker({ docs, selected, onChange, title }) {
+            if (!docs.length) return null;
+            const toggle = (id) => onChange(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+            return (
+                <div className="p-3 rounded-lg border border-slate-200 bg-slate-50">
+                    <p className="text-[11px] font-bold text-slate-500 uppercase mb-1.5"><i className="ph ph-paperclip"></i> {title || 'Documents à joindre'}</p>
+                    <div className="flex flex-col gap-1">
+                        {docs.map((d) => (
+                            <label key={d.id} className="flex items-center gap-2 text-xs text-slate-700">
+                                <input type="checkbox" checked={selected.includes(d.id)} onChange={() => toggle(d.id)} className="accent-amber-500" />
+                                <i className={`ph ${d.mime === 'application/pdf' ? 'ph-file-pdf text-red-500' : 'ph-image text-blue-500'}`}></i> {docLabel(d)}
+                            </label>
+                        ))}
+                    </div>
+                </div>
+            );
+        }
+
+        // Partage du message et des fichiers en une fois (feuille de partage du téléphone : WhatsApp, Mail…)
+        function ShareDocsBar({ docs, text, title, onShared }) {
+            const loaded = useDocsReady(docs);
+            const [msg, setMsg] = useState('');
+            if (!docs.length) return null;
+            const share = async () => {
+                setMsg('');
+                if (!docs.every((d) => DocStore.peek(d.id))) { setMsg('Documents en cours de chargement, réessayez dans un instant.'); return; }
+                const files = docs.map((d) => dataUrlToFile(DocStore.peek(d.id), docFileName(d), d.mime));
+                if (!(navigator.canShare && navigator.canShare({ files }))) {
+                    setMsg('Ce navigateur ne permet pas d’envoyer des fichiers directement. Envoyez le message avec le bouton WhatsApp ou E-mail, puis « Télécharger les documents » et joignez-les.');
+                    return;
+                }
+                try { await navigator.share({ files, text, title }); onShared(); }
+                catch (e) { if (!e || e.name !== 'AbortError') setMsg('Partage impossible : ' + ((e && e.message) || e)); }
+            };
+            return (
+                <div className="space-y-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button onClick={share} disabled={!loaded.ready} className="py-2 rounded-lg font-bold text-sm bg-slate-900 text-white hover:bg-slate-800 flex items-center justify-center gap-1 disabled:opacity-50">
+                            {loaded.ready ? <><i className="ph ph-share-network"></i> Partager message + {docs.length} doc.</> : <><i className="ph ph-spinner animate-spin"></i> Préparation…</>}
+                        </button>
+                        <button onClick={() => downloadDocs(docs).catch((e) => setMsg('Téléchargement impossible : ' + e.message))} disabled={!loaded.ready} className="py-2 rounded-lg font-bold text-sm bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 flex items-center justify-center gap-1 disabled:opacity-50"><i className="ph ph-download-simple"></i> Télécharger les documents</button>
+                    </div>
+                    <p className="text-[10px] text-slate-400 leading-snug">Sur téléphone : « Partager » ouvre la liste des applications, choisissez WhatsApp puis le contact — le message et les fichiers partent ensemble. Sur ordinateur : envoyez le message, puis joignez les documents téléchargés.</p>
+                    {loaded.error && <p className="text-[11px] text-red-600">Document indisponible : {loaded.error}</p>}
+                    {msg && <p className="text-[11px] text-red-600">{msg}</p>}
+                </div>
+            );
+        }
+
         function OrderFulfillmentView({ orderId, orders, saveOrders, clients, catalog, saveCatalog, company, logoUrl, onBack }) {
             const order = orders.find((o) => o.id === orderId);
             const [ful, setFul] = useState(() => (order ? normalizeFulfillment(order) : null));
@@ -6154,6 +6420,8 @@
             const [openKey, setOpenKey] = useState(null);
             const [newPartnerFor, setNewPartnerFor] = useState(null);
             const [toast, setToast] = useState('');
+            const fulRef = useRef(ful);
+            fulRef.current = ful;
 
             useEffect(() => {
                 const handler = (e) => { if (dirty) { e.preventDefault(); e.returnValue = ''; } };
@@ -6204,17 +6472,45 @@
             const activeLines = lines.filter((l) => lineState(l.key).status !== 'annule');
             const confirmedCount = activeLines.filter((l) => lineState(l.key).status === 'confirme').length;
 
-            const messageFor = (g) => (ful.partnerMessages[g.partner.id] != null ? ful.partnerMessages[g.partner.id] : buildPartnerMessage({ partner: g.partner, lines: g.lines, order, client, ful, company }));
+            // ----- Documents -----
+            const docs = ful.documents || [];
+            const docById = (id) => docs.find((d) => d.id === id);
+            const defaultDocsFor = (g) => docs.filter((d) => (DOC_KINDS[d.kind] || DOC_KINDS.autre).for.some((cat) => g.lines.some((l) => LINE_KINDS[l.kind].category === cat))).map((d) => d.id);
+            const selectedDocsFor = (g) => (Array.isArray(ful.partnerDocs[g.partner.id]) ? ful.partnerDocs[g.partner.id] : defaultDocsFor(g)).map(docById).filter(Boolean);
+            const clientDocs = (Array.isArray(ful.clientDocs) ? ful.clientDocs : docs.filter((d) => d.kind === 'voucher').map((d) => d.id)).map(docById).filter(Boolean);
+            const addDocs = (added) => { const cur = fulRef.current; persist({ ...cur, documents: [...(cur.documents || []), ...added] }, `${added.length} document(s) ajouté(s).`); };
+            const patchDoc = (id, patch) => update({ documents: docs.map((d) => (d.id === id ? { ...d, ...patch } : d)) });
+            const stripDocIds = (cur, ids) => ({
+                ...cur,
+                documents: (cur.documents || []).filter((d) => !ids.includes(d.id)),
+                partnerDocs: Object.fromEntries(Object.entries(cur.partnerDocs || {}).map(([k, v]) => [k, (v || []).filter((x) => !ids.includes(x))])),
+                clientDocs: Array.isArray(cur.clientDocs) ? cur.clientDocs.filter((x) => !ids.includes(x)) : cur.clientDocs,
+            });
+            const removeDoc = async (d) => {
+                if (!window.confirm(`Supprimer définitivement « ${docLabel(d)} » ?`)) return;
+                await DocStore.remove(d);
+                persist(stripDocIds(fulRef.current, [d.id]), 'Document supprimé.');
+            };
+            const removeAllDocs = async () => {
+                if (!window.confirm(`Supprimer définitivement les ${docs.length} document(s) de cette commande ?`)) return;
+                await Promise.all(docs.map((d) => DocStore.remove(d)));
+                persist(stripDocIds(fulRef.current, docs.map((d) => d.id)), 'Documents supprimés.');
+            };
+            const tripOver = !!order.dateOut && order.dateOut < todayISO();
+
+            const messageFor = (g) => (ful.partnerMessages[g.partner.id] != null ? ful.partnerMessages[g.partner.id] : buildPartnerMessage({ partner: g.partner, lines: g.lines, order, client, ful, company, docs: selectedDocsFor(g) }));
             const subjectFor = (g) => `Commande ${normalizeCompany(company).name} – ${order.id}${order.dateIn ? ' – ' + formatShortDateFR(order.dateIn) : ''}`;
 
             // Fixe les partenaires suggérés et marque les lignes comme envoyées
             const markSent = (g, via) => {
-                const next = { ...ful, lines: { ...ful.lines } };
+                const cur = fulRef.current;
+                const next = { ...cur, lines: { ...cur.lines } };
+                const sentDocs = via === 'partage' ? selectedDocsFor(g).map(docLabel) : [];
                 g.lines.forEach((l) => {
                     const st = { ...emptyLineState(), ...(next.lines[l.key] || {}) };
-                    next.lines[l.key] = { ...st, partnerId: g.partner.id, partnerSnapshot: snapshotOf(g.partner), status: st.status === 'confirme' ? 'confirme' : 'envoye', sentAt: nowLabel(), sentVia: via };
+                    next.lines[l.key] = { ...st, partnerId: g.partner.id, partnerSnapshot: snapshotOf(g.partner), status: st.status === 'confirme' ? 'confirme' : 'envoye', sentAt: nowLabel(), sentVia: via, sentDocs };
                 });
-                persist(next, via === 'copie' ? 'Message copié. Lignes marquées « Envoyé ».' : `${via === 'whatsapp' ? 'WhatsApp' : 'La messagerie'} s’ouvre avec le message : appuyez sur Envoyer. Lignes marquées « Envoyé ».`);
+                persist(next, via === 'copie' ? 'Message copié. Lignes marquées « Envoyé ».' : via === 'partage' ? `Message et ${sentDocs.length} document(s) partagés. Lignes marquées « Envoyé ».` : `${via === 'whatsapp' ? 'WhatsApp' : 'La messagerie'} s’ouvre avec le message : appuyez sur Envoyer. Lignes marquées « Envoyé ».`);
             };
             const sendPartner = (g, via) => {
                 const text = messageFor(g);
@@ -6236,10 +6532,12 @@
             };
 
             // ----- Confirmation client -----
-            const clientMessage = ful.clientMessage || buildClientConfirmationMessage({ order, client, ful, company, lines });
+            const clientMessage = ful.clientMessage || buildClientConfirmationMessage({ order, client, ful, company, lines, docs: clientDocs });
             const sendClient = (via) => {
                 const text = clientMessage;
-                if (via === 'whatsapp') {
+                if (via === 'partage') {
+                    // déjà envoyé par la feuille de partage
+                } else if (via === 'whatsapp') {
                     if (!client || !client.phone) { alert('Le client n’a pas de numéro de téléphone dans sa fiche.'); return; }
                     window.open(whatsappUrl(client.phone, text), '_blank');
                 } else if (via === 'email') {
@@ -6248,10 +6546,10 @@
                 } else {
                     (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).catch(() => alert('Copie impossible : sélectionnez le texte et copiez-le.'));
                 }
-                const next = { ...ful, clientConfirmation: { sentAt: nowLabel(), via } };
+                const next = { ...fulRef.current, clientConfirmation: { sentAt: nowLabel(), via, docs: via === 'partage' ? clientDocs.map(docLabel) : [] } };
                 saveOrders(orders.map((o) => (o.id === order.id ? { ...o, fulfillment: next, orderStatus: o.orderStatus === 'En attente' ? 'Confirmé' : o.orderStatus } : o)));
                 setFul(next); setDirty(false);
-                flash(via === 'copie' ? 'Confirmation copiée et notée comme envoyée.' : 'Message ouvert : appuyez sur Envoyer. Confirmation notée comme envoyée.');
+                flash(via === 'copie' ? 'Confirmation copiée et notée comme envoyée.' : via === 'partage' ? 'Confirmation et documents partagés. Confirmation notée comme envoyée.' : 'Message ouvert : appuyez sur Envoyer. Confirmation notée comme envoyée.');
             };
             const printConfirmation = () => {
                 if (dirty) persist(ful);
@@ -6324,6 +6622,9 @@
                                 <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={ful.includeClientPhone} onChange={(e) => update({ includeClientPhone: e.target.checked })} className="accent-amber-500" /> Transmettre le téléphone du client aux partenaires</label>
                             </div>
 
+                            <OrderDocumentsPanel docs={docs} defaultTraveler={client ? `${client.firstName || ''} ${client.lastName || ''}`.trim() : ''} tripOver={tripOver}
+                                onAdd={addDocs} onPatch={patchDoc} onRemove={removeDoc} onRemoveAll={removeAllDocs} />
+
                             <div className="bg-white p-5 rounded-2xl shadow-sm border border-amber-200 space-y-3">
                                 <h3 className="font-bold text-lg flex items-center gap-2 border-b border-slate-100 pb-2 text-amber-700"><i className="ph ph-list-checks"></i> Prestations de la commande ({lines.length})</h3>
                                 {lines.length === 0 && <p className="text-sm text-slate-400">Cette commande ne contient aucune prestation.</p>}
@@ -6342,7 +6643,7 @@
                                                 <div className="flex-1 min-w-0 cursor-pointer" onClick={() => setOpenKey(open ? null : line.key)}>
                                                     <div className="flex items-center gap-2 flex-wrap">{kindBadge(line.kind)} <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${SUPPLIER_STATUS[st.status].cls}`}>{SUPPLIER_STATUS[st.status].label}</span></div>
                                                     <p className="font-bold text-sm mt-1 truncate">{line.label}</p>
-                                                    <p className="text-xs text-slate-500">{line.when}{eff.time ? ` · ${eff.time}` : ''}{st.sentAt ? ` · envoyé le ${st.sentAt} (${st.sentVia})` : ''}</p>
+                                                    <p className="text-xs text-slate-500">{line.when}{eff.time ? ` · ${eff.time}` : ''}{st.sentAt ? ` · envoyé le ${st.sentAt} (${st.sentVia}${st.sentDocs && st.sentDocs.length ? `, ${st.sentDocs.length} doc.` : ''})` : ''}</p>
                                                 </div>
                                                 <div className="flex items-center gap-2 shrink-0">
                                                     <select value={st.partnerId || (partner ? partner.id : '')} onChange={(e) => { if (e.target.value === '__new') { setNewPartnerFor(line); return; } assign(line.key, e.target.value); }} className={`p-2 border rounded-lg text-sm max-w-[220px] ${partner ? 'bg-white border-slate-200' : 'bg-red-50 border-red-200'}`}>
@@ -6415,6 +6716,8 @@
                                                 </div>
                                                 <textarea rows={10} value={messageFor(g)} onChange={(e) => update({ partnerMessages: { ...ful.partnerMessages, [p.id]: e.target.value } })} className="w-full p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono leading-relaxed outline-none focus:border-amber-500" />
                                                 {custom && <button onClick={() => { const pm = { ...ful.partnerMessages }; delete pm[p.id]; update({ partnerMessages: pm }); }} className="text-[11px] underline text-slate-500">Message modifié à la main — régénérer depuis les informations</button>}
+                                                <DocAttachPicker docs={docs} selected={selectedDocsFor(g).map((d) => d.id)} onChange={(ids) => update({ partnerDocs: { ...ful.partnerDocs, [p.id]: ids } })} title={`Documents à joindre pour ${p.name}`} />
+                                                <ShareDocsBar docs={selectedDocsFor(g)} text={messageFor(g)} title={subjectFor(g)} onShared={() => markSent(g, 'partage')} />
                                                 <div className="grid grid-cols-3 gap-2">
                                                     <button onClick={() => sendPartner(g, 'whatsapp')} disabled={!p.phone} className={`py-2 rounded-lg font-bold text-sm flex items-center justify-center gap-1 disabled:opacity-40 ${p.preferredChannel === 'whatsapp' ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}`}><i className="ph ph-whatsapp-logo"></i> WhatsApp</button>
                                                     <button onClick={() => sendPartner(g, 'email')} disabled={!p.email} className={`py-2 rounded-lg font-bold text-sm flex items-center justify-center gap-1 disabled:opacity-40 ${p.preferredChannel === 'email' ? 'bg-blue-600 text-white hover:bg-blue-700' : 'bg-blue-50 text-blue-700 border border-blue-200'}`}><i className="ph ph-envelope-simple"></i> E-mail</button>
@@ -6447,6 +6750,8 @@
                                             <textarea rows={14} value={clientMessage} onChange={(e) => update({ clientMessage: e.target.value })} className="w-full p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono leading-relaxed outline-none focus:border-amber-500" />
                                         </OfField>
                                         {ful.clientMessage && <button onClick={() => update({ clientMessage: '' })} className="text-[11px] underline text-slate-500">Message modifié à la main — régénérer depuis les informations</button>}
+                                        <DocAttachPicker docs={docs} selected={clientDocs.map((d) => d.id)} onChange={(ids) => update({ clientDocs: ids })} title="Documents à joindre pour le client (vouchers, billets…)" />
+                                        <ShareDocsBar docs={clientDocs} text={clientMessage} title={`Confirmation de votre réservation – ${ful.confirmationNo}`} onShared={() => sendClient('partage')} />
                                         <div className="grid grid-cols-2 gap-2">
                                             <button onClick={() => sendClient('whatsapp')} className="py-2 rounded-lg font-bold text-sm bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center gap-1"><i className="ph ph-whatsapp-logo"></i> WhatsApp client</button>
                                             <button onClick={() => sendClient('email')} className="py-2 rounded-lg font-bold text-sm bg-blue-600 text-white hover:bg-blue-700 flex items-center justify-center gap-1"><i className="ph ph-envelope-simple"></i> E-mail client</button>
