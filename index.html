@@ -1375,6 +1375,7 @@
                   <NavItem icon="ph-check-circle" label="Commandes" active={currentView === 'orders' || currentView === 'order-fulfillment'} onClick={() => navigateTo('orders')} />
                   <NavItem icon="ph-handshake" label="Partenaires" active={currentView === 'partners'} onClick={() => navigateTo('partners')} />
                   <NavItem icon="ph-receipt" label="Factures" active={currentView === 'invoices' || currentView === 'invoice'} onClick={() => navigateTo('invoices')} />
+                  <NavItem icon="ph-calculator" label="Finance & compta" active={currentView === 'finance'} onClick={() => navigateTo('finance')} />
                   
                   <div className="pt-4 mt-4 border-t border-slate-800">
                     <p className="px-4 text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Administration</p>
@@ -1410,6 +1411,7 @@
                     <NavItem icon="ph-check-circle" label="Commandes" active={currentView === 'orders' || currentView === 'order-fulfillment'} onClick={() => navigateTo('orders')} />
                     <NavItem icon="ph-handshake" label="Partenaires" active={currentView === 'partners'} onClick={() => navigateTo('partners')} />
                     <NavItem icon="ph-receipt" label="Factures" active={currentView === 'invoices' || currentView === 'invoice'} onClick={() => navigateTo('invoices')} />
+                    <NavItem icon="ph-calculator" label="Finance & compta" active={currentView === 'finance'} onClick={() => navigateTo('finance')} />
                     <div className="pt-4 mt-4 border-t border-slate-800">
                       <p className="px-4 text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Administration</p>
                       <NavItem icon="ph-database" label="Catalogue Base" active={currentView === 'catalog'} onClick={() => navigateTo('catalog')} />
@@ -1444,7 +1446,8 @@
                   {currentView === 'order-fulfillment' && <OrderFulfillmentView key={navKey} orderId={currentPayload && currentPayload.orderId} orders={orders} saveOrders={saveOrders} clients={clients} catalog={catalog} saveCatalog={saveCatalog} company={company} logoUrl={logoUrl} onBack={() => navigateTo('orders')} />}
                   {currentView === 'partners' && <PartnersView catalog={catalog} saveCatalog={saveCatalog} orders={orders} />}
                   {currentView === 'invoices' && <InvoicesListView orders={orders} clients={clients} onNavigate={navigateTo} />}
-                  {currentView === 'invoice' && <InvoiceView order={currentPayload?.order} clients={clients} logoUrl={logoUrl} company={company} onCancel={() => navigateTo('invoices')} />}
+                  {currentView === 'invoice' && <InvoiceView order={(currentPayload?.order && orders.find((o) => o.id === currentPayload.order.id)) || currentPayload?.order} clients={clients} logoUrl={logoUrl} company={company} orders={orders} onIssue={(id, invoice) => saveOrders(orders.map((o) => (o.id === id ? { ...o, invoice } : o)))} onCancel={() => navigateTo('invoices')} />}
+                  {currentView === 'finance' && <FinanceView orders={orders} clients={clients} company={company} saveCompany={saveCompany} onNavigate={navigateTo} />}
                   {currentView === 'catalog' && <CatalogAdminView catalog={catalog} setCatalog={saveCatalog} />}
                   
                   {currentView === 'settings' && <SettingsView focusSection={currentPayload && currentPayload.section} logoUrl={storedLogoUrl} logoBroken={storedLogoBroken} saveLogoUrl={saveLogoUrl} company={company} saveCompany={saveCompany} catalog={catalog} saveCatalog={saveCatalog} clients={clients} saveClients={saveClients} quotes={quotes} saveQuotes={saveQuotes} orders={orders} saveOrders={saveOrders} requests={requests} saveRequests={saveRequests} />}
@@ -2850,13 +2853,14 @@
                       <th className="p-4 font-semibold">Dossier</th>
                       <th className="p-4 font-semibold">Date</th>
                       <th className="p-4 font-semibold">Montant</th>
+                      <th className="p-4 font-semibold">Statut</th>
                       <th className="p-4 font-semibold text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {orders.length===0 && <tr><td colSpan="6" className="p-8 text-center text-slate-500">Aucune facture générée.</td></tr>}
+                    {orders.length===0 && <tr><td colSpan="7" className="p-8 text-center text-slate-500">Aucune facture générée.</td></tr>}
                     {orders.map((o) => {
-                      const invoiceNo = "FAC-" + o.id.replace('CMD-', '').slice(-6);
+                      const invoiceNo = o.invoice && o.invoice.no ? o.invoice.no : defaultInvoiceNo(o);
                       return (
                       <tr key={o.id} className="hover:bg-slate-50 transition">
                         <td className="p-4 font-bold text-slate-600">{invoiceNo}</td>
@@ -2866,6 +2870,7 @@
                         </td>
                         <td className="p-4 text-sm">{o.date}</td>
                         <td className="p-4 font-bold">{renderMoney(o.total || 0, o.currency || 'MAD')}</td>
+                        <td className="p-4">{o.invoice && o.invoice.no ? <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 whitespace-nowrap">Émise le {formatShortDateFR(o.invoice.date)}</span> : <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-500 whitespace-nowrap">À émettre</span>}</td>
                         <td className="p-4 text-right">
                           <button onClick={() => onNavigate('invoice', { order: o })} className="text-blue-600 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 p-2 rounded-lg transition flex items-center gap-2 ml-auto" title="Voir la facture">
                               <i className="ph ph-eye text-xl"></i> <span className="hidden sm:inline">Ouvrir</span>
@@ -2880,12 +2885,23 @@
           );
         }
 
-        function InvoiceView({ order, clients, logoUrl, company, onCancel }) {
+        const defaultInvoiceNo = (order) => "FAC-" + order.id.replace('CMD-', '').slice(-6);
+        function InvoiceView({ order, clients, logoUrl, company, orders = [], onIssue, onCancel }) {
+            const [issuing, setIssuing] = useState(null);
             if (!order) return <div className="p-8 text-center text-slate-500">Aucune commande sélectionnée.</div>;
             
             const client = clients.find(c => c.id == order.clientId);
-            const invoiceNo = "FAC-" + order.id.replace('CMD-', '').slice(-6);
-            const issueDate = new Date().toLocaleDateString('fr-FR');
+            const issued = order.invoice && order.invoice.no ? order.invoice : null;
+            const invoiceNo = issued ? issued.no : defaultInvoiceNo(order);
+            const issueDate = issued ? formatShortDateFR(issued.date) : new Date().toLocaleDateString('fr-FR');
+            const confirmIssue = () => {
+                const no = String(issuing.no || '').trim();
+                if (!no) { alert('Indiquez un numéro de facture.'); return; }
+                if (orders.some((o) => o.id !== order.id && o.invoice && o.invoice.no === no)) { alert(`Le numéro ${no} est déjà utilisé par une autre facture.`); return; }
+                if (!parseISODate(issuing.date)) { alert('Indiquez la date de la facture.'); return; }
+                onIssue && onIssue(order.id, { no, date: issuing.date, issuedAt: nowLabel() });
+                setIssuing(null);
+            };
             
             const { 
                 accommodations = [], activities = [], transports = [], cars = [], 
@@ -2913,13 +2929,24 @@
                             <h2 className="text-2xl font-black">Facture {invoiceNo}</h2>
                             <p className="text-slate-400 text-sm">Basée sur la commande : {tripName}</p>
                         </div>
-                        <div className="flex gap-3">
+                        <div className="flex flex-wrap gap-3 justify-center">
                             <button onClick={onCancel} className="px-4 py-2 bg-slate-800 hover:bg-slate-700 rounded-lg font-medium transition">Retour</button>
+                            {!issued && onIssue && <button onClick={() => setIssuing({ no: defaultInvoiceNo(order), date: todayISO() })} className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-900 font-bold rounded-lg transition flex items-center gap-2"><i className="ph ph-seal-check"></i> Émettre la facture</button>}
+                            {issued && <span className="px-3 py-2 rounded-lg bg-emerald-500/20 text-emerald-300 text-sm font-bold flex items-center gap-1"><i className="ph ph-seal-check"></i> Émise le {formatShortDateFR(issued.date)}</span>}
                             <button onClick={() => window.print()} className="px-4 py-2 bg-blue-600 hover:bg-blue-500 font-bold rounded-lg transition flex items-center gap-2">
                                 <i className="ph ph-printer"></i> Imprimer / PDF
                             </button>
                         </div>
                     </div>
+                    {issuing && (
+                        <div className="no-print mb-6 p-4 rounded-2xl border border-amber-300 bg-amber-50 flex flex-wrap items-end gap-3" data-invoice-issue="1">
+                            <div><label className="block text-xs font-bold mb-1 text-slate-600">N° de facture</label><input value={issuing.no} onChange={(e) => setIssuing({ ...issuing, no: e.target.value })} className="p-2 border border-slate-300 rounded-lg text-sm bg-white" /></div>
+                            <div><label className="block text-xs font-bold mb-1 text-slate-600">Date de la facture</label><input type="date" value={issuing.date} onChange={(e) => setIssuing({ ...issuing, date: e.target.value })} className="p-2 border border-slate-300 rounded-lg text-sm bg-white" /></div>
+                            <p className="text-xs text-slate-600 flex-1 min-w-[200px]">Une fois émise, la facture garde ce numéro et cette date, et elle entre dans l’export comptable. Vérifie avec ton comptable le format de numérotation à suivre.</p>
+                            <button onClick={() => setIssuing(null)} className="px-3 py-2 rounded-lg bg-white border text-sm">Annuler</button>
+                            <button onClick={confirmIssue} className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 font-bold text-sm">Confirmer l’émission</button>
+                        </div>
+                    )}
 
                     {/* Document Facture Printable */}
                     <div className="w-full bg-white text-black p-10 shadow-lg border border-slate-200 font-sans print:shadow-none print:border-none print:py-0 print:px-[12mm]">
@@ -3331,7 +3358,8 @@
                 setSaved(false);
             };
             const save = () => {
-                saveCompany({ ...draft, pricingConditions: draft.pricingConditions.filter((t) => t && t.trim()) });
+                const { expenses: _e, accounting: _a, ...rest } = draft;
+                saveCompany({ ...rest, ...(company.expenses ? { expenses: company.expenses } : {}), ...(company.accounting ? { accounting: company.accounting } : {}), pricingConditions: draft.pricingConditions.filter((t) => t && t.trim()) });
                 setSaved(true);
                 setTimeout(() => setSaved(false), 2500);
             };
@@ -6216,8 +6244,8 @@
             const pending = {};
             const ref = (key) => window.fbDoc(window.fbDb, 'artifacts', window.fbAppId, 'public', 'data', 'shared_photos', key);
             const ready = () => !!(window.fbDb && window.fbDoc && window.fbAuth && window.fbAuth.currentUser);
-            const put = async (dataUrl) => {
-                const id = 'doc' + offerUid();
+            const put = async (dataUrl, prefix = 'doc') => {
+                const id = prefix + offerUid();
                 mem[id] = dataUrl;
                 const parts = [];
                 for (let i = 0; i < dataUrl.length; i += CHUNK) parts.push(dataUrl.slice(i, i + CHUNK));
@@ -6735,6 +6763,544 @@
                         <div><p className="text-[11px] uppercase font-bold text-amber-400">Marge estimée</p><p className="text-lg font-black text-amber-400">{renderMoney(fc.margin, cur)}</p></div>
                         <div><p className="text-[11px] uppercase font-bold text-slate-400">Trésorerie de la commande</p><p className={`text-lg font-black ${fc.cash < 0 ? 'text-red-400' : 'text-emerald-400'}`}>{renderMoney(fc.cash, cur)}</p><p className="text-[10px] text-slate-400">encaissé − versé aux partenaires</p></div>
                     </div>
+                </div>
+            );
+        }
+
+        // ==========================================
+        // 8. FINANCE ET COMPTABILITÉ
+        // ==========================================
+        // Recettes et règlements : lus dans les commandes (fulfillment.finance).
+        // Dépenses et réglages comptables : enregistrés dans le document « company » (company.expenses, company.accounting).
+        // Justificatifs de dépenses : stockés comme les documents (shared_photos, clés « rec… ») et INCLUS dans les sauvegardes.
+        const EXPENSE_CATEGORIES = [
+            'Publicité et marketing', 'Téléphone et internet', 'Transport et carburant', 'Logiciels et abonnements',
+            'Fournitures et matériel', 'Frais bancaires', 'Impôts et taxes', 'Cotisations sociales',
+            'Repas et réceptions', 'Commissions et intermédiaires', 'Frais de déplacement', 'Autre',
+        ];
+        const ofSelectInline = 'p-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:border-amber-500';
+        const DEFAULT_ACCOUNTING = { caBase: 'encaisse', plafond: 200000, irRate: 1, clientThreshold: 80000 };
+        const accountingSettings = (company) => ({ ...DEFAULT_ACCOUNTING, ...((company && company.accounting) || {}) });
+        const companyExpenses = (company) => (Array.isArray(company && company.expenses) ? company.expenses : []);
+        const QUARTERS = { 1: [1, 3], 2: [4, 6], 3: [7, 9], 4: [10, 12] };
+        const MONTHS_SHORT = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+
+        const periodLabel = (p) => (p.kind === 'year' ? `Année ${p.year}` : p.kind === 'quarter' ? `T${p.quarter} ${p.year}` : p.kind === 'month' ? `${MONTHS_FR[p.month - 1]} ${p.year}` : 'Toute la période');
+        const periodSlug = (p) => (p.kind === 'year' ? `${p.year}` : p.kind === 'quarter' ? `${p.year}-T${p.quarter}` : p.kind === 'month' ? `${p.year}-${pad2(p.month)}` : 'tout');
+        const inPeriod = (iso, p) => {
+            const d = parseISODate(iso);
+            if (!d) return p.kind === 'all';
+            if (p.kind === 'all') return true;
+            if (d.y !== p.year) return false;
+            if (p.kind === 'year') return true;
+            if (p.kind === 'month') return d.m === p.month;
+            const [a, b] = QUARTERS[p.quarter];
+            return d.m >= a && d.m <= b;
+        };
+        const clientNameOf = (clients, id) => { const c = clients.find((x) => x.id == id); return c ? `${c.firstName || ''} ${c.lastName || ''}`.trim() : 'Client inconnu'; };
+
+        // Journal de tous les mouvements financiers
+        function buildLedger(orders, clients, expenses) {
+            const rows = [];
+            orders.forEach((o) => {
+                const fin = normalizeFinance(o.fulfillment && o.fulfillment.finance);
+                const cname = clientNameOf(clients, o.clientId);
+                const feeRatio = Number(o.total) > 0 ? (Number(o.finalFee) || 0) / Number(o.total) : 0;
+                fin.clientPayments.forEach((p) => rows.push({
+                    id: p.id, date: p.date, type: 'encaissement', label: `${cname} · ${o.tripName || o.id}`, counterpart: cname, clientId: o.clientId,
+                    orderId: o.id, tripName: o.tripName || '', amount: p.amountMAD, inflow: p.amountMAD, outflow: 0, fees: roundMoney(p.amountMAD * feeRatio),
+                    method: p.method, ref: p.ref, note: p.note, currency: p.currency, origAmount: p.amount,
+                }));
+                fin.partnerPayments.forEach((p) => {
+                    const direct = p.payer === 'client';
+                    rows.push({
+                        id: p.id, date: p.date, type: direct ? 'direct' : 'reglement', label: `${p.partnerName || 'Partenaire'} · ${o.tripName || o.id}`,
+                        counterpart: p.partnerName || 'Partenaire', clientId: o.clientId, orderId: o.id, tripName: o.tripName || '', amount: p.amountMAD,
+                        inflow: 0, outflow: direct ? 0 : p.amountMAD, fees: 0, method: p.method, ref: p.ref, note: p.note, currency: p.currency, origAmount: p.amount,
+                    });
+                });
+            });
+            expenses.forEach((e) => rows.push({
+                id: e.id, date: e.date, type: 'depense', label: `${e.category} · ${e.label}`, counterpart: e.supplier || '', category: e.category, expenseLabel: e.label,
+                orderId: e.orderId || '', tripName: '', amount: e.amountMAD, inflow: 0, outflow: e.amountMAD, fees: 0,
+                method: e.method, ref: e.ref, note: e.note, currency: e.currency, origAmount: e.amount, receipt: e.receipt || null,
+            }));
+            return rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.type.localeCompare(b.type));
+        }
+        const LEDGER_TYPES = {
+            encaissement: { label: 'Encaissement client', cls: 'bg-emerald-100 text-emerald-700', sign: '+' },
+            reglement: { label: 'Règlement partenaire', cls: 'bg-amber-100 text-amber-800', sign: '−' },
+            depense: { label: 'Dépense', cls: 'bg-red-100 text-red-700', sign: '−' },
+            direct: { label: 'Payé direct par le client (hors caisse)', cls: 'bg-blue-100 text-blue-700', sign: '' },
+        };
+        const summarize = (rows) => {
+            const enc = sumBy(rows.filter((r) => r.type === 'encaissement'), (r) => r.amount);
+            const fees = sumBy(rows.filter((r) => r.type === 'encaissement'), (r) => r.fees);
+            const reg = sumBy(rows.filter((r) => r.type === 'reglement'), (r) => r.amount);
+            const dep = sumBy(rows.filter((r) => r.type === 'depense'), (r) => r.amount);
+            const dir = sumBy(rows.filter((r) => r.type === 'direct'), (r) => r.amount);
+            return { enc: roundMoney(enc), fees: roundMoney(fees), reg: roundMoney(reg), dep: roundMoney(dep), dir: roundMoney(dir), result: roundMoney(enc - reg - dep) };
+        };
+        const caBaseValue = (s, acc) => (acc.caBase === 'honoraires' ? s.fees : s.enc);
+
+        // ---------- Générateur de fichiers Excel (.xlsx) sans dépendance ----------
+        const XlsxWriter = (() => {
+            const enc = new TextEncoder();
+            const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+            const crc32 = (u8) => { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC[(c ^ u8[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+            // Archive ZIP « stockée » (sans compression) : suffisante et lue par Excel, LibreOffice et Google Sheets.
+            const zip = (files) => {
+                const chunks = []; const central = []; let offset = 0;
+                const u16 = (v) => [v & 255, (v >>> 8) & 255];
+                const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+                files.forEach((f) => {
+                    const name = enc.encode(f.name); const data = typeof f.data === 'string' ? enc.encode(f.data) : f.data; const crc = crc32(data);
+                    const local = [...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0)];
+                    chunks.push(new Uint8Array(local), name, data);
+                    central.push(new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(offset)]), name);
+                    offset += local.length + name.length + data.length;
+                });
+                const cSize = central.reduce((s, c) => s + c.length, 0);
+                const end = new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(cSize), ...u32(offset), ...u16(0)]);
+                return new Blob([...chunks, ...central, end], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+            };
+            const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
+            const colName = (i) => { let s = ''; i += 1; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+            const serial = (iso) => { const d = parseISODate(iso); return d ? Date.UTC(d.y, d.m - 1, d.d) / 86400000 + 25569 : null; };
+            // Cellule : texte, nombre, { date: 'AAAA-MM-JJ' }, { money: n }, { bold: 'texte' }, { boldMoney: n }
+            const cell = (v, ref) => {
+                if (v === null || v === undefined || v === '') return '';
+                if (typeof v === 'number') return `<c r="${ref}"><v>${v}</v></c>`;
+                if (typeof v === 'object') {
+                    if ('date' in v) { const s = serial(v.date); return s === null ? '' : `<c r="${ref}" s="2"><v>${s}</v></c>`; }
+                    if ('money' in v) return `<c r="${ref}" s="3"><v>${roundMoney(v.money)}</v></c>`;
+                    if ('boldMoney' in v) return `<c r="${ref}" s="4"><v>${roundMoney(v.boldMoney)}</v></c>`;
+                    if ('bold' in v) return `<c r="${ref}" s="1" t="inlineStr"><is><t xml:space="preserve">${esc(v.bold)}</t></is></c>`;
+                }
+                return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
+            };
+            const sheetXml = ({ rows, widths, headerRow }) => {
+                const cols = (widths || []).map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+                const body = rows.map((r, ri) => `<row r="${ri + 1}">${r.map((v, ci) => cell(ri === headerRow && typeof v === 'string' ? { bold: v } : v, colName(ci) + (ri + 1))).join('')}</row>`).join('');
+                const pane = headerRow != null ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${headerRow + 1}" topLeftCell="A${headerRow + 2}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` : '';
+                return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${pane}${cols ? `<cols>${cols}</cols>` : ''}<sheetData>${body}</sheetData></worksheet>`;
+            };
+            const build = (sheets) => {
+                const files = [];
+                files.push({ name: '[Content_Types].xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>` });
+                files.push({ name: '_rels/.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` });
+                files.push({ name: 'xl/workbook.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map((s, i) => `<sheet name="${esc(s.name.replace(/[\\/?*[\]:]/g, '').slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>` });
+                files.push({ name: 'xl/_rels/workbook.xml.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` });
+                files.push({ name: 'xl/styles.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF1EBE1"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>` });
+                sheets.forEach((s, i) => files.push({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s) }));
+                return zip(files);
+            };
+            return { build };
+        })();
+
+        const downloadBlob = (blob, name) => {
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = name;
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+        };
+
+        // Classeur pour le comptable
+        function buildAccountingWorkbook({ period, orders, clients, company }) {
+            const c = normalizeCompany(company);
+            const acc = accountingSettings(company);
+            const all = buildLedger(orders, clients, companyExpenses(company));
+            const rows = all.filter((r) => inPeriod(r.date, period));
+            const s = summarize(rows);
+            const year = period.kind === 'all' ? new Date().getFullYear() : period.year;
+            const yearRows = all.filter((r) => inPeriod(r.date, { kind: 'year', year }));
+            const ys = summarize(yearRows);
+            const baseLabel = acc.caBase === 'honoraires' ? 'Honoraires encaissés (estimés au prorata)' : 'Total encaissé par DI’ALLO';
+            const synth = [
+                [{ bold: `${c.name} — Comptabilité ${periodLabel(period)}` }],
+                [`ICE : ${c.ice || '—'}`],
+                [`Statut : auto-entrepreneur (sans TVA) · Export du ${new Date().toLocaleDateString('fr-FR')}`],
+                [],
+                ['Rubrique', 'Montant (MAD)'],
+                ['Encaissements clients', { money: s.enc }],
+                ['dont honoraires (estimés au prorata de chaque commande)', { money: s.fees }],
+                ['Règlements aux partenaires', { money: s.reg }],
+                ['Dépenses de l’entreprise', { money: s.dep }],
+                [{ bold: 'Résultat de trésorerie (encaissements − règlements − dépenses)' }, { boldMoney: s.result }],
+                ['Paiements faits directement par les clients aux partenaires (hors caisse, pour information)', { money: s.dir }],
+                [],
+                [{ bold: 'Auto-entrepreneur — base retenue pour le chiffre d’affaires' }, baseLabel],
+                ['Chiffre d’affaires de la période (base retenue)', { money: caBaseValue(s, acc) }],
+                [`Impôt estimé (${acc.irRate} % du chiffre d’affaires retenu)`, { money: caBaseValue(s, acc) * acc.irRate / 100 }],
+                [`Cumul ${year} (base retenue)`, { money: caBaseValue(ys, acc) }],
+                [`Plafond annuel`, { money: acc.plafond }],
+                [],
+                ['Chiffres calculés par le CRM DI’ALLO à partir des paiements saisis. À vérifier par le comptable, notamment la base du chiffre d’affaires (débours).'],
+            ];
+            const enc = rows.filter((r) => r.type === 'encaissement');
+            const reg = rows.filter((r) => r.type === 'reglement');
+            const dir = rows.filter((r) => r.type === 'direct');
+            const dep = rows.filter((r) => r.type === 'depense');
+            const invoices = orders.filter((o) => o.invoice && inPeriod(o.invoice.date, period)).sort((a, b) => String(a.invoice.no).localeCompare(String(b.invoice.no)));
+            const quarterly = [1, 2, 3, 4].map((q) => { const qs = summarize(all.filter((r) => inPeriod(r.date, { kind: 'quarter', year, quarter: q }))); const b = caBaseValue(qs, acc); return [`T${q} ${year}`, { money: qs.enc }, { money: qs.fees }, { money: b }, { money: b * acc.irRate / 100 }]; });
+            return XlsxWriter.build([
+                { name: 'Synthèse', rows: synth, widths: [78, 38], headerRow: 4 },
+                { name: 'Encaissements', headerRow: 0, widths: [12, 26, 22, 34, 22, 18, 10, 14, 14, 16, 30], rows: [
+                    ['Date', 'Client', 'Commande', 'Dossier', 'Mode', 'Référence', 'Devise', 'Montant reçu', 'Montant MAD', 'dont honoraires', 'Note'],
+                    ...enc.map((r) => [{ date: r.date }, r.counterpart, r.orderId, r.tripName, r.method, r.ref, r.currency, { money: r.origAmount }, { money: r.amount }, { money: r.fees }, r.note]),
+                    [{ bold: 'Total' }, '', '', '', '', '', '', '', { boldMoney: s.enc }, { boldMoney: s.fees }],
+                ] },
+                { name: 'Règlements partenaires', headerRow: 0, widths: [12, 28, 22, 34, 22, 18, 14, 30], rows: [
+                    ['Date', 'Partenaire', 'Commande', 'Dossier', 'Mode', 'Référence', 'Montant MAD', 'Note'],
+                    ...reg.map((r) => [{ date: r.date }, r.counterpart, r.orderId, r.tripName, r.method, r.ref, { money: r.amount }, r.note]),
+                    [{ bold: 'Total' }, '', '', '', '', '', { boldMoney: s.reg }],
+                ] },
+                { name: 'Paiements directs', headerRow: 0, widths: [12, 28, 26, 22, 34, 22, 14], rows: [
+                    ['Date', 'Partenaire', 'Client', 'Commande', 'Dossier', 'Mode', 'Montant MAD'],
+                    ...dir.map((r) => [{ date: r.date }, r.counterpart, clientNameOf(clients, r.clientId), r.orderId, r.tripName, r.method, { money: r.amount }]),
+                    [{ bold: 'Total (hors caisse DI’ALLO)' }, '', '', '', '', '', { boldMoney: s.dir }],
+                ] },
+                { name: 'Dépenses', headerRow: 0, widths: [12, 26, 34, 24, 20, 18, 14, 20, 12, 30], rows: [
+                    ['Date', 'Catégorie', 'Libellé', 'Fournisseur', 'Mode', 'Référence', 'Montant MAD', 'Commande liée', 'Justificatif', 'Note'],
+                    ...dep.map((r) => [{ date: r.date }, r.category, r.expenseLabel, r.counterpart, r.method, r.ref, { money: r.amount }, r.orderId, r.receipt ? 'Oui' : 'Non', r.note]),
+                    [{ bold: 'Total' }, '', '', '', '', '', { boldMoney: s.dep }],
+                ] },
+                { name: 'Factures', headerRow: 0, widths: [16, 12, 26, 22, 34, 14, 14, 14, 14, 14, 14], rows: [
+                    ['N° facture', 'Date', 'Client', 'Commande', 'Dossier', 'Prestations', 'Honoraires', 'Total', 'Encaissé', 'Payé direct', 'Reste dû'],
+                    ...invoices.map((o) => { const f = computeOrderFinance(o); return [o.invoice.no, { date: o.invoice.date }, clientNameOf(clients, o.clientId), o.id, o.tripName || '', { money: o.subTotal || 0 }, { money: o.finalFee || 0 }, { money: o.total || 0 }, { money: f.received }, { money: f.direct }, { money: Math.max(0, f.balance) }]; }),
+                ] },
+                { name: 'Déclaration trimestrielle', headerRow: 0, widths: [14, 22, 22, 26, 20], rows: [
+                    ['Trimestre', 'Total encaissé', 'Honoraires estimés', 'CA (base retenue)', `Impôt estimé (${acc.irRate} %)`],
+                    ...quarterly,
+                    [],
+                    [`Base retenue : ${baseLabel}. Plafond annuel : ${acc.plafond} MAD. À vérifier avec le comptable avant déclaration.`],
+                ] },
+            ]);
+        }
+
+        // ---------- Écran Finance ----------
+        function ExpenseForm({ initial, orders, clients, onSave, onCancel }) {
+            const [e, setE] = useState(() => ({ date: todayISO(), category: EXPENSE_CATEGORIES[0], label: '', supplier: '', amount: '', currency: 'MAD', method: PAYMENT_METHODS[0], ref: '', orderId: '', note: '', receipt: null, ...(initial || {}) }));
+            const [busy, setBusy] = useState('');
+            const set = (k) => (ev) => setE({ ...e, [k]: ev.target.value });
+            const onFile = async (ev) => {
+                const f = ev.target.files && ev.target.files[0];
+                ev.target.value = '';
+                if (!f) return;
+                setBusy('Import du justificatif…');
+                try {
+                    const prepared = await prepareDocFile(f);
+                    const stored = await DocStore.put(prepared.dataUrl, 'rec');
+                    setE((cur) => ({ ...cur, receipt: { id: stored.id, chunks: stored.chunks, cloud: stored.cloud, mime: prepared.mime, size: prepared.size, origName: f.name, kind: 'autre' } }));
+                    setBusy(stored.cloud ? '' : 'Justificatif enregistré sur cet appareil seulement (cloud indisponible).');
+                } catch (err) { setBusy('Import impossible : ' + err.message); }
+            };
+            const submit = () => {
+                const a = Number(String(e.amount).replace(/\s/g, '').replace(',', '.'));
+                if (!e.label.trim()) { alert('Indique un libellé.'); return; }
+                if (!(a > 0)) { alert('Indique un montant.'); return; }
+                onSave({ ...e, id: e.id || 'exp' + offerUid(), label: e.label.trim(), supplier: e.supplier.trim(), amount: a, amountMAD: roundMoney(toMAD(a, e.currency)), recordedAt: e.recordedAt || nowLabel() });
+            };
+            return (
+                <div className="p-4 rounded-2xl border border-amber-200 bg-amber-50/40 space-y-3">
+                    <p className="font-bold text-sm">{initial && initial.id ? 'Modifier la dépense' : 'Nouvelle dépense'}</p>
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <OfField label="Date"><input type="date" value={e.date} onChange={set('date')} className={ofInput + ' bg-white'} /></OfField>
+                        <OfField label="Catégorie"><select value={e.category} onChange={set('category')} className={ofInput + ' bg-white'}>{EXPENSE_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}</select></OfField>
+                        <OfField label="Libellé" className="col-span-2"><input value={e.label} onChange={set('label')} placeholder="Ex. Publicité Instagram décembre" className={ofInput + ' bg-white'} /></OfField>
+                        <OfField label="Fournisseur"><input value={e.supplier} onChange={set('supplier')} placeholder="Ex. Meta, Inwi…" className={ofInput + ' bg-white'} /></OfField>
+                        <OfField label="Montant"><input type="number" min="0" step="0.01" value={e.amount} onChange={set('amount')} className={ofInput + ' bg-white font-bold'} /></OfField>
+                        <OfField label="Devise"><select value={e.currency} onChange={set('currency')} className={ofInput + ' bg-white'}>{Object.keys(EXCHANGE_RATES).map((c) => <option key={c} value={c}>{c}</option>)}</select></OfField>
+                        <OfField label="Mode de paiement"><select value={e.method} onChange={set('method')} className={ofInput + ' bg-white'}>{PAYMENT_METHODS.map((m) => <option key={m} value={m}>{m}</option>)}</select></OfField>
+                        <OfField label="Référence"><input value={e.ref} onChange={set('ref')} placeholder="N° facture fournisseur…" className={ofInput + ' bg-white'} /></OfField>
+                        <OfField label="Commande liée (facultatif)" className="col-span-2 md:col-span-3">
+                            <select value={e.orderId} onChange={set('orderId')} className={ofInput + ' bg-white'}>
+                                <option value="">— Frais généraux de l’entreprise —</option>
+                                {orders.map((o) => <option key={o.id} value={o.id}>{o.id} · {clientNameOf(clients, o.clientId)} · {o.tripName}</option>)}
+                            </select>
+                        </OfField>
+                        <OfField label="Note" className="col-span-2 md:col-span-4"><input value={e.note} onChange={set('note')} className={ofInput + ' bg-white'} /></OfField>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <label className="cursor-pointer text-xs font-bold px-3 py-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-50"><i className="ph ph-paperclip"></i> {e.receipt ? 'Remplacer le justificatif' : 'Joindre un justificatif (PDF / photo)'}
+                            <input type="file" accept="application/pdf,image/*" className="hidden" onChange={onFile} />
+                        </label>
+                        {e.receipt && <span className="text-xs text-emerald-700 font-bold"><i className="ph ph-check-circle"></i> {e.receipt.origName}</span>}
+                        {busy && <span className="text-xs text-amber-700">{busy}</span>}
+                        <div className="ml-auto flex gap-2">
+                            <button onClick={onCancel} className="px-4 py-2 rounded-lg bg-white border text-sm">Annuler</button>
+                            <button onClick={submit} className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 font-bold text-sm">Enregistrer la dépense</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        function ReceiptButton({ receipt, label }) {
+            const loaded = useDocsReady(receipt ? [receipt] : []);
+            if (!receipt) return <span className="text-slate-300 text-xs">—</span>;
+            const open = () => {
+                const data = DocStore.peek(receipt.id);
+                if (!data) { alert(loaded.error ? 'Justificatif indisponible : ' + loaded.error : 'Justificatif en cours de chargement, réessaie.'); return; }
+                window.open(URL.createObjectURL(dataUrlToFile(data, (label || 'justificatif') + (receipt.mime === 'application/pdf' ? '.pdf' : '.jpg'), receipt.mime)), '_blank');
+            };
+            return <button onClick={open} title="Voir le justificatif" className={`text-lg ${loaded.error ? 'text-red-400' : 'text-slate-500 hover:text-slate-900'}`}><i className={`ph ${receipt.mime === 'application/pdf' ? 'ph-file-pdf' : 'ph-image'}`}></i></button>;
+        }
+
+        function FinanceView({ orders, clients, company, saveCompany, onNavigate }) {
+            const now = new Date();
+            const [tab, setTab] = useState('dashboard');
+            const [period, setPeriod] = useState({ kind: 'year', year: now.getFullYear(), quarter: Math.floor(now.getMonth() / 3) + 1, month: now.getMonth() + 1 });
+            const [typeFilter, setTypeFilter] = useState('');
+            const [search, setSearch] = useState('');
+            const [editing, setEditing] = useState(null);
+            const [toast, setToast] = useState('');
+            const acc = accountingSettings(company);
+            const expenses = companyExpenses(company);
+            const ledger = buildLedger(orders, clients, expenses);
+            const rows = ledger.filter((r) => inPeriod(r.date, period));
+            const s = summarize(rows);
+            const yearRows = ledger.filter((r) => inPeriod(r.date, { kind: 'year', year: period.year }));
+            const ys = summarize(yearRows);
+            const yearBase = caBaseValue(ys, acc);
+            const pctPlafond = acc.plafond > 0 ? Math.round((yearBase / acc.plafond) * 100) : 0;
+            const outstanding = orders.map((o) => computeOrderFinance(o));
+            const toCollect = sumBy(outstanding.filter((f) => f.balance > 0.5), (f) => f.balance);
+            const toPay = sumBy(outstanding, (f) => f.toPay);
+            const years = Array.from(new Set([now.getFullYear(), ...ledger.map((r) => (parseISODate(r.date) || {}).y).filter(Boolean)])).sort((a, b) => b - a);
+            const flash = (m) => { setToast(m); setTimeout(() => setToast(''), 2800); };
+            const saveAcc = (patch) => saveCompany({ ...company, accounting: { ...acc, ...patch } });
+            const saveExpense = (e) => {
+                const list = expenses.some((x) => x.id === e.id) ? expenses.map((x) => (x.id === e.id ? e : x)) : [...expenses, e];
+                saveCompany({ ...company, expenses: list });
+                setEditing(null);
+                flash('Dépense enregistrée.');
+            };
+            const removeExpense = async (e) => {
+                if (!window.confirm(`Supprimer la dépense « ${e.label} » (${renderMoney(e.amountMAD, 'MAD')}) et son justificatif ?`)) return;
+                if (e.receipt) await DocStore.remove(e.receipt);
+                saveCompany({ ...company, expenses: expenses.filter((x) => x.id !== e.id) });
+                flash('Dépense supprimée.');
+            };
+            const exportExcel = () => {
+                const blob = buildAccountingWorkbook({ period, orders, clients, company });
+                downloadBlob(blob, `Comptabilite_DIALLO_${periodSlug(period)}.xlsx`);
+                flash('Fichier Excel téléchargé.');
+            };
+            const periodReceipts = rows.filter((r) => r.type === 'depense' && r.receipt);
+            const downloadReceipts = async () => {
+                for (const r of periodReceipts) {
+                    try {
+                        const data = await DocStore.get(r.receipt);
+                        downloadBlob(dataUrlToFile(data, `${r.date}_${r.expenseLabel}`.replace(/[\\/:*?"<>|]+/g, '') + (r.receipt.mime === 'application/pdf' ? '.pdf' : '.jpg'), r.receipt.mime), `${r.date}_${r.expenseLabel}`.replace(/[\\/:*?"<>|]+/g, '') + (r.receipt.mime === 'application/pdf' ? '.pdf' : '.jpg'));
+                        await new Promise((res) => setTimeout(res, 400));
+                    } catch (err) { alert(`Justificatif indisponible (${r.expenseLabel}) : ${err.message}`); }
+                }
+            };
+
+            // Mois par mois (année sélectionnée)
+            const monthly = Array.from({ length: 12 }, (_, i) => ({ m: i + 1, ...summarize(ledger.filter((r) => inPeriod(r.date, { kind: 'month', year: period.year, month: i + 1 }))) }));
+            const maxBar = Math.max(1, ...monthly.map((x) => Math.max(x.enc, x.reg + x.dep)));
+            // Clients de l'année (base encaissée)
+            const byClient = {};
+            yearRows.filter((r) => r.type === 'encaissement').forEach((r) => { byClient[r.counterpart] = (byClient[r.counterpart] || 0) + r.amount; });
+            const topClients = Object.entries(byClient).sort((a, b) => b[1] - a[1]).slice(0, 8);
+
+            const filtered = rows.filter((r) => (!typeFilter || r.type === typeFilter) && (!search || cityKey([r.label, r.counterpart, r.ref, r.note, r.orderId].join(' ')).includes(cityKey(search))));
+            const Kpi = ({ label, value, cls, sub }) => <div className={`p-4 rounded-2xl border ${cls || 'bg-white border-slate-200'}`}><p className="text-[11px] uppercase font-bold opacity-70">{label}</p><p className="text-2xl font-black mt-1">{renderMoney(value, 'MAD')}</p>{sub && <p className="text-[11px] mt-0.5 opacity-70">{sub}</p>}</div>;
+
+            return (
+                <div className="max-w-7xl mx-auto space-y-6 pb-16">
+                    <div className="flex flex-col md:flex-row justify-between md:items-end gap-3 border-b border-slate-200 pb-4">
+                        <div>
+                            <h2 className="text-3xl font-black text-slate-800 tracking-tight">Finance & comptabilité</h2>
+                            <p className="text-slate-500 mt-1">Encaissements, règlements partenaires, dépenses et export pour le comptable. Statut auto-entrepreneur, sans TVA.</p>
+                        </div>
+                        <div className="flex flex-wrap gap-2 items-center">
+                            <select value={period.kind} onChange={(e) => setPeriod({ ...period, kind: e.target.value })} className={ofSelectInline}>
+                                <option value="year">Année</option><option value="quarter">Trimestre</option><option value="month">Mois</option><option value="all">Tout</option>
+                            </select>
+                            {period.kind !== 'all' && <select value={period.year} onChange={(e) => setPeriod({ ...period, year: Number(e.target.value) })} className={ofSelectInline}>{years.map((y) => <option key={y} value={y}>{y}</option>)}</select>}
+                            {period.kind === 'quarter' && <select value={period.quarter} onChange={(e) => setPeriod({ ...period, quarter: Number(e.target.value) })} className={ofSelectInline}>{[1, 2, 3, 4].map((q) => <option key={q} value={q}>T{q}</option>)}</select>}
+                            {period.kind === 'month' && <select value={period.month} onChange={(e) => setPeriod({ ...period, month: Number(e.target.value) })} className={ofSelectInline}>{MONTHS_FR.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}</select>}
+                        </div>
+                    </div>
+
+                    {toast && <div className="fixed bottom-6 left-1/2 -translate-x-1/2 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-[80] text-sm font-bold"><i className="ph ph-check-circle"></i> {toast}</div>}
+
+                    <div className="flex flex-wrap gap-2">
+                        {[['dashboard', 'Tableau de bord'], ['journal', 'Journal'], ['expenses', `Dépenses (${expenses.length})`], ['export', 'Export comptable']].map(([k, l]) => (
+                            <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 rounded-xl font-bold text-sm ${tab === k ? 'bg-amber-500 text-slate-900' : 'bg-white border border-slate-200 text-slate-600'}`}>{l}</button>
+                        ))}
+                    </div>
+
+                    {tab === 'dashboard' && (
+                        <div className="space-y-6">
+                            <p className="text-sm font-bold text-slate-500">{periodLabel(period)}</p>
+                            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                                <Kpi label="Encaissé" value={s.enc} cls="bg-emerald-50 border-emerald-200 text-emerald-900" sub={`dont honoraires ≈ ${renderMoney(s.fees, 'MAD')}`} />
+                                <Kpi label="Réglé aux partenaires" value={s.reg} cls="bg-amber-50 border-amber-200 text-amber-900" />
+                                <Kpi label="Dépenses" value={s.dep} cls="bg-red-50 border-red-200 text-red-900" />
+                                <Kpi label="Résultat de trésorerie" value={s.result} cls="bg-slate-900 border-slate-900 text-white" sub="encaissé − partenaires − dépenses" />
+                                <Kpi label="Payé direct aux partenaires" value={s.dir} cls="bg-blue-50 border-blue-200 text-blue-900" sub="hors caisse, pour information" />
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div className="p-4 rounded-2xl bg-white border border-slate-200 flex justify-between items-center"><div><p className="text-[11px] uppercase font-bold text-slate-400">Reste à encaisser (toutes commandes)</p><p className="text-xl font-black text-red-600">{renderMoney(toCollect, 'MAD')}</p></div><button onClick={() => onNavigate('orders')} className="text-xs font-bold underline text-slate-500">Voir les commandes</button></div>
+                                <div className="p-4 rounded-2xl bg-white border border-slate-200 flex justify-between items-center"><div><p className="text-[11px] uppercase font-bold text-slate-400">Reste à régler aux partenaires</p><p className="text-xl font-black text-amber-700">{renderMoney(toPay, 'MAD')}</p></div><button onClick={() => onNavigate('orders')} className="text-xs font-bold underline text-slate-500">Voir les commandes</button></div>
+                            </div>
+
+                            {/* Auto-entrepreneur */}
+                            <div className="bg-white p-5 rounded-2xl border border-slate-200 space-y-4">
+                                <div className="flex flex-wrap justify-between items-center gap-2">
+                                    <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-bank text-amber-600"></i> Auto-entrepreneur {period.year}</h3>
+                                    <div className="flex flex-wrap gap-2 items-center text-xs">
+                                        <span className="text-slate-500">Base du chiffre d’affaires :</span>
+                                        <select value={acc.caBase} onChange={(e) => saveAcc({ caBase: e.target.value })} className="p-1.5 border border-slate-200 rounded-lg bg-white text-xs">
+                                            <option value="encaisse">Tout l’encaissé (prudent)</option>
+                                            <option value="honoraires">Honoraires seulement</option>
+                                        </select>
+                                        <span className="text-slate-500">Plafond</span><input type="number" value={acc.plafond} onChange={(e) => saveAcc({ plafond: Number(e.target.value) || 0 })} className="w-28 p-1.5 border border-slate-200 rounded-lg text-xs" />
+                                        <span className="text-slate-500">Taux</span><input type="number" step="0.1" value={acc.irRate} onChange={(e) => saveAcc({ irRate: Number(e.target.value) || 0 })} className="w-16 p-1.5 border border-slate-200 rounded-lg text-xs" /><span className="text-slate-500">%</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div className="flex justify-between text-sm mb-1"><span>Chiffre d’affaires {period.year} : <strong>{renderMoney(yearBase, 'MAD')}</strong></span><span className={pctPlafond >= 100 ? 'text-red-600 font-black' : pctPlafond >= 80 ? 'text-amber-700 font-black' : 'text-slate-500'}>{pctPlafond} % du plafond de {renderMoney(acc.plafond, 'MAD')}</span></div>
+                                    <div className="h-3 rounded-full bg-slate-100 overflow-hidden"><div className={`h-full ${pctPlafond >= 100 ? 'bg-red-500' : pctPlafond >= 80 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: Math.min(100, pctPlafond) + '%' }}></div></div>
+                                    {pctPlafond >= 80 && <p className="text-xs mt-2 text-red-700 font-bold"><i className="ph ph-warning"></i> {pctPlafond >= 100 ? 'Plafond dépassé' : 'Plafond bientôt atteint'} : parles-en à ton comptable (base des débours, passage en société).</p>}
+                                </div>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-sm">
+                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1">Trimestre</th><th className="py-1 text-right">Total encaissé</th><th className="py-1 text-right">Honoraires ≈</th><th className="py-1 text-right">CA (base retenue)</th><th className="py-1 text-right">Impôt estimé ({acc.irRate} %)</th></tr></thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {[1, 2, 3, 4].map((q) => { const qs = summarize(ledger.filter((r) => inPeriod(r.date, { kind: 'quarter', year: period.year, quarter: q }))); const b = caBaseValue(qs, acc); return (
+                                                <tr key={q}><td className="py-1.5 font-bold">T{q}</td><td className="py-1.5 text-right">{renderMoney(qs.enc, 'MAD')}</td><td className="py-1.5 text-right">{renderMoney(qs.fees, 'MAD')}</td><td className="py-1.5 text-right font-bold">{renderMoney(b, 'MAD')}</td><td className="py-1.5 text-right font-bold text-amber-700">{renderMoney(b * acc.irRate / 100, 'MAD')}</td></tr>
+                                            ); })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <p className="text-[11px] text-slate-500 leading-snug">L’impôt de l’auto-entrepreneur se calcule sur le chiffre d’affaires <strong>encaissé</strong>, déclaré chaque trimestre ; les dépenses ne sont pas déductibles. Les paiements faits directement par tes clients à tes partenaires n’entrent pas dans tes encaissements. Fais valider par ton comptable la base à retenir : les montants reversés aux partenaires (débours) peuvent être traités différemment selon la façon dont ils sont facturés. Honoraires estimés au prorata de chaque commande.</p>
+                                {topClients.some(([, v]) => v >= acc.clientThreshold) && <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2"><i className="ph ph-info"></i> Au moins un client dépasse {renderMoney(acc.clientThreshold, 'MAD')} sur l’année : pour un client professionnel, le surplus est soumis à une retenue à la source de 30 % opérée par ce client. À vérifier avec ton comptable.</p>}
+                            </div>
+
+                            {/* Mois par mois */}
+                            <div className="bg-white p-5 rounded-2xl border border-slate-200">
+                                <h3 className="font-bold text-lg mb-3 flex items-center gap-2"><i className="ph ph-chart-bar text-amber-600"></i> Mois par mois — {period.year}</h3>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-sm">
+                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1 pr-2">Mois</th><th className="py-1 pr-2 w-1/3"></th><th className="py-1 pr-2 text-right">Encaissé</th><th className="py-1 pr-2 text-right">Partenaires</th><th className="py-1 pr-2 text-right">Dépenses</th><th className="py-1 text-right">Résultat</th></tr></thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {monthly.map((x) => (
+                                                <tr key={x.m}>
+                                                    <td className="py-1.5 pr-2 font-bold capitalize">{MONTHS_SHORT[x.m - 1]}</td>
+                                                    <td className="py-1.5 pr-2"><div className="h-2 rounded bg-emerald-400" style={{ width: (x.enc / maxBar * 100) + '%' }}></div><div className="h-2 rounded bg-red-300 mt-0.5" style={{ width: ((x.reg + x.dep) / maxBar * 100) + '%' }}></div></td>
+                                                    <td className="py-1.5 pr-2 text-right">{x.enc ? renderMoney(x.enc, 'MAD') : '—'}</td>
+                                                    <td className="py-1.5 pr-2 text-right">{x.reg ? renderMoney(x.reg, 'MAD') : '—'}</td>
+                                                    <td className="py-1.5 pr-2 text-right">{x.dep ? renderMoney(x.dep, 'MAD') : '—'}</td>
+                                                    <td className={`py-1.5 text-right font-bold ${x.result < 0 ? 'text-red-600' : ''}`}>{x.enc || x.reg || x.dep ? renderMoney(x.result, 'MAD') : '—'}</td>
+                                                </tr>
+                                            ))}
+                                            <tr className="font-black"><td className="py-2">Total</td><td></td><td className="py-2 text-right">{renderMoney(ys.enc, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.reg, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.dep, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.result, 'MAD')}</td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                                <p className="text-[11px] text-slate-400 mt-2">Barre verte : encaissements · barre rouge : règlements partenaires + dépenses.</p>
+                            </div>
+
+                            {topClients.length > 0 && (
+                                <div className="bg-white p-5 rounded-2xl border border-slate-200">
+                                    <h3 className="font-bold text-lg mb-3 flex items-center gap-2"><i className="ph ph-users text-amber-600"></i> Encaissements par client — {period.year}</h3>
+                                    <div className="space-y-1.5">
+                                        {topClients.map(([name, v]) => <div key={name} className="flex justify-between text-sm"><span>{name}</span><span className={`font-bold ${v >= acc.clientThreshold ? 'text-amber-700' : ''}`}>{renderMoney(v, 'MAD')}</span></div>)}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {tab === 'journal' && (
+                        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                            <div className="p-4 flex flex-wrap gap-2 items-center border-b border-slate-100">
+                                <p className="font-bold mr-auto">{periodLabel(period)} · {filtered.length} mouvement(s)</p>
+                                <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className={ofSelectInline}>
+                                    <option value="">Tous les types</option>
+                                    {Object.entries(LEDGER_TYPES).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+                                </select>
+                                <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Rechercher…" className={ofSelectInline + ' w-48'} />
+                            </div>
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-sm">
+                                    <thead className="bg-slate-50"><tr className="text-[11px] uppercase text-slate-500 text-left"><th className="p-3">Date</th><th className="p-3">Type</th><th className="p-3">Libellé</th><th className="p-3">Mode / réf.</th><th className="p-3 text-right">Entrée</th><th className="p-3 text-right">Sortie</th><th className="p-3"></th></tr></thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                        {filtered.length === 0 && <tr><td colSpan="7" className="p-6 text-center text-slate-400">Aucun mouvement sur cette période.</td></tr>}
+                                        {filtered.map((r) => (
+                                            <tr key={r.type + r.id} className="hover:bg-slate-50">
+                                                <td className="p-3 whitespace-nowrap">{formatShortDateFR(r.date)}</td>
+                                                <td className="p-3"><span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${LEDGER_TYPES[r.type].cls}`}>{LEDGER_TYPES[r.type].label}</span></td>
+                                                <td className="p-3"><p className="font-medium">{r.label}</p>{r.orderId && <p className="text-[11px] text-slate-400">{r.orderId}</p>}</td>
+                                                <td className="p-3 text-xs text-slate-500">{[r.method, r.ref].filter(Boolean).join(' · ')}</td>
+                                                <td className="p-3 text-right font-bold text-emerald-700 whitespace-nowrap">{r.inflow ? '+ ' + renderMoney(r.inflow, 'MAD') : ''}</td>
+                                                <td className="p-3 text-right font-bold text-red-600 whitespace-nowrap">{r.outflow ? '− ' + renderMoney(r.outflow, 'MAD') : (r.type === 'direct' ? <span className="text-blue-600 font-normal text-xs">{renderMoney(r.amount, 'MAD')} (hors caisse)</span> : '')}</td>
+                                                <td className="p-3 text-right">{r.type === 'depense' && <ReceiptButton receipt={r.receipt} label={r.expenseLabel} />}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                    <tfoot className="bg-slate-50 font-black"><tr><td className="p-3" colSpan="4">Total</td><td className="p-3 text-right text-emerald-700">+ {renderMoney(sumBy(filtered, (r) => r.inflow), 'MAD')}</td><td className="p-3 text-right text-red-600">− {renderMoney(sumBy(filtered, (r) => r.outflow), 'MAD')}</td><td></td></tr></tfoot>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
+                    {tab === 'expenses' && (
+                        <div className="space-y-4">
+                            {editing ? <ExpenseForm initial={editing} orders={orders} clients={clients} onSave={saveExpense} onCancel={() => setEditing(null)} />
+                                : <button onClick={() => setEditing({})} className="bg-amber-500 text-slate-900 px-4 py-2 rounded-lg font-bold hover:bg-amber-600 flex items-center gap-2 shadow"><i className="ph ph-plus-circle text-lg"></i> Ajouter une dépense</button>}
+                            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                                <div className="p-4 border-b border-slate-100 flex flex-wrap gap-3 justify-between items-center">
+                                    <p className="font-bold">{periodLabel(period)} · {rows.filter((r) => r.type === 'depense').length} dépense(s) · {renderMoney(s.dep, 'MAD')}</p>
+                                    <div className="flex flex-wrap gap-1">{EXPENSE_CATEGORIES.map((c) => { const t = sumBy(rows.filter((r) => r.type === 'depense' && r.category === c), (r) => r.amount); return t ? <span key={c} className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600">{c} : {renderMoney(t, 'MAD')}</span> : null; })}</div>
+                                </div>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-sm">
+                                        <thead className="bg-slate-50"><tr className="text-[11px] uppercase text-slate-500 text-left"><th className="p-3">Date</th><th className="p-3">Catégorie</th><th className="p-3">Libellé</th><th className="p-3">Fournisseur</th><th className="p-3 text-right">Montant</th><th className="p-3">Justif.</th><th className="p-3"></th></tr></thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {rows.filter((r) => r.type === 'depense').length === 0 && <tr><td colSpan="7" className="p-6 text-center text-slate-400">Aucune dépense sur cette période.</td></tr>}
+                                            {rows.filter((r) => r.type === 'depense').map((r) => { const e = expenses.find((x) => x.id === r.id); return (
+                                                <tr key={r.id} className="hover:bg-slate-50">
+                                                    <td className="p-3 whitespace-nowrap">{formatShortDateFR(r.date)}</td>
+                                                    <td className="p-3 text-xs">{r.category}</td>
+                                                    <td className="p-3"><p className="font-medium">{r.expenseLabel}</p>{r.orderId && <p className="text-[11px] text-slate-400">Commande {r.orderId}</p>}</td>
+                                                    <td className="p-3 text-xs text-slate-500">{r.counterpart || '—'}</td>
+                                                    <td className="p-3 text-right font-bold whitespace-nowrap">{renderMoney(r.amount, 'MAD')}{r.currency !== 'MAD' && <span className="block text-[10px] font-normal text-slate-400">{renderMoney(toMAD(r.origAmount, r.currency), r.currency)}</span>}</td>
+                                                    <td className="p-3"><ReceiptButton receipt={r.receipt} label={r.expenseLabel} /></td>
+                                                    <td className="p-3 text-right whitespace-nowrap"><button onClick={() => setEditing(e)} className="text-slate-500 hover:text-slate-900 px-1" title="Modifier"><i className="ph ph-pencil-simple"></i></button><button onClick={() => removeExpense(e)} className="text-red-400 hover:text-red-600 px-1" title="Supprimer"><i className="ph ph-trash"></i></button></td>
+                                                </tr>
+                                            ); })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <p className="text-[11px] text-slate-500">En auto-entrepreneur, les dépenses ne réduisent pas l’impôt (calculé sur le chiffre d’affaires), mais elles permettent de connaître ton vrai résultat. Les justificatifs sont inclus dans les sauvegardes du CRM.</p>
+                        </div>
+                    )}
+
+                    {tab === 'export' && (
+                        <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-4 max-w-3xl">
+                            <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-microsoft-excel-logo text-emerald-600"></i> Export pour le comptable — {periodLabel(period)}</h3>
+                            <p className="text-sm text-slate-600">Un fichier Excel avec 7 onglets : Synthèse, Encaissements, Règlements partenaires, Paiements directs (hors caisse), Dépenses, Factures émises, Déclaration trimestrielle. Choisis la période en haut à droite (mois, trimestre ou année).</p>
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+                                <div className="p-3 rounded-xl bg-slate-50 border"><p className="text-[11px] uppercase font-bold text-slate-400">Encaissements</p><p className="font-black">{rows.filter((r) => r.type === 'encaissement').length}</p></div>
+                                <div className="p-3 rounded-xl bg-slate-50 border"><p className="text-[11px] uppercase font-bold text-slate-400">Règlements</p><p className="font-black">{rows.filter((r) => r.type === 'reglement').length}</p></div>
+                                <div className="p-3 rounded-xl bg-slate-50 border"><p className="text-[11px] uppercase font-bold text-slate-400">Dépenses</p><p className="font-black">{rows.filter((r) => r.type === 'depense').length}</p></div>
+                                <div className="p-3 rounded-xl bg-slate-50 border"><p className="text-[11px] uppercase font-bold text-slate-400">Factures émises</p><p className="font-black">{orders.filter((o) => o.invoice && inPeriod(o.invoice.date, period)).length}</p></div>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                                <button onClick={exportExcel} className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-2"><i className="ph ph-download-simple"></i> Télécharger le fichier Excel</button>
+                                <button onClick={downloadReceipts} disabled={!periodReceipts.length} className="px-5 py-2.5 rounded-xl bg-white border border-slate-300 font-bold flex items-center gap-2 disabled:opacity-40"><i className="ph ph-paperclip"></i> Télécharger les justificatifs ({periodReceipts.length})</button>
+                            </div>
+                            {orders.some((o) => !o.invoice && computeOrderFinance(o).paid > 0.5) && <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2"><i className="ph ph-info"></i> Certaines commandes payées n’ont pas encore de facture émise : ouvre-les dans « Factures » et clique sur « Émettre la facture » pour leur donner un numéro définitif.</p>}
+                        </div>
+                    )}
                 </div>
             );
         }
