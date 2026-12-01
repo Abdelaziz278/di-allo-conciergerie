@@ -2734,6 +2734,21 @@
                   <p className="text-slate-500 mt-1">Suivi des dossiers validés et facturation.</p>
                 </div>
               </div>
+              {orders.length > 0 && (() => {
+                  const all = orders.map((o) => computeOrderFinance(o));
+                  const toCollect = sumBy(all.filter((f) => f.balance > 0.5), (f) => f.balance);
+                  const toPay = sumBy(all, (f) => f.toPay);
+                  const unpaid = all.filter((f) => f.clientStatus === 'non_paye').length;
+                  const deposit = all.filter((f) => f.clientStatus === 'acompte').length;
+                  return (
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                          <div className="bg-white rounded-xl border border-slate-200 p-3"><p className="text-[11px] uppercase font-bold text-slate-400">Reste à encaisser</p><p className="text-xl font-black text-red-600">{renderMoney(toCollect, 'MAD')}</p></div>
+                          <div className="bg-white rounded-xl border border-slate-200 p-3"><p className="text-[11px] uppercase font-bold text-slate-400">À régler aux partenaires</p><p className="text-xl font-black text-amber-700">{renderMoney(toPay, 'MAD')}</p></div>
+                          <div className="bg-white rounded-xl border border-slate-200 p-3"><p className="text-[11px] uppercase font-bold text-slate-400">Commandes non payées</p><p className="text-xl font-black">{unpaid}</p></div>
+                          <div className="bg-white rounded-xl border border-slate-200 p-3"><p className="text-[11px] uppercase font-bold text-slate-400">Avec acompte seulement</p><p className="text-xl font-black">{deposit}</p></div>
+                      </div>
+                  );
+              })()}
               <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
                 <table className="w-full text-left border-collapse">
                   <thead className="bg-slate-50 border-b border-slate-200">
@@ -2764,6 +2779,13 @@
                                   <span className={`px-1.5 py-0.5 rounded font-bold ${conf === act.length ? 'bg-emerald-100 text-emerald-700' : sent ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>Partenaires : {conf}/{act.length} confirmé(s){sent > conf ? ` · ${sent - conf} envoyé(s)` : ''}</span>
                                   {o.fulfillment && o.fulfillment.clientConfirmation && <span className="px-1.5 py-0.5 rounded font-bold bg-emerald-100 text-emerald-700">Client confirmé</span>}
                                   {o.fulfillment && (o.fulfillment.documents || []).length > 0 && <span className="px-1.5 py-0.5 rounded font-bold bg-slate-100 text-slate-600"><i className="ph ph-paperclip"></i> {o.fulfillment.documents.length} doc.</span>}
+                              </p>;
+                          })()}
+                          {(() => {
+                              const fc = computeOrderFinance(o);
+                              return <p className="text-[11px] mt-1 flex flex-wrap gap-1">
+                                  <span className={`px-1.5 py-0.5 rounded font-bold ${CLIENT_PAY_STATUS[fc.clientStatus].cls}`}>Client : {CLIENT_PAY_STATUS[fc.clientStatus].label}{fc.clientStatus === 'acompte' ? ` · reste ${renderMoney(fc.balance, o.currency || 'MAD')}` : ''}</span>
+                                  {fc.partners.length > 0 && <span className={`px-1.5 py-0.5 rounded font-bold ${fc.toPay > 0.5 || fc.partnersOpen ? 'bg-red-50 text-red-700' : 'bg-emerald-100 text-emerald-700'}`}>Partenaires : {fc.toPay > 0.5 ? `${renderMoney(fc.toPay, o.currency || 'MAD')} à régler` : (fc.partnersOpen ? 'montant à définir' : 'réglés')}</span>}
                               </p>;
                           })()}
                         </td>
@@ -3009,6 +3031,20 @@
                                     <span className="text-2xl font-black uppercase text-slate-800">TOTAL TTC À PAYER</span>
                                     <span className="text-3xl font-black text-slate-900">{renderMoney(total, currency)}</span>
                                 </div>
+                                {(() => {
+                                    const fc = computeOrderFinance(order);
+                                    if (fc.paid <= 0.5) return null;
+                                    return (
+                                        <div className="mt-4 pt-4 border-t border-slate-200 space-y-1">
+                                            {fc.received > 0.5 && <div className="flex justify-between text-slate-600"><span>Déjà réglé à DI’ALLO</span><span>− {renderMoney(fc.received, currency)}</span></div>}
+                                            {fc.direct > 0.5 && <div className="flex justify-between text-slate-600"><span>Réglé directement aux prestataires</span><span>− {renderMoney(fc.direct, currency)}</span></div>}
+                                            <div className="flex justify-between items-end pt-2">
+                                                <span className="text-lg font-black uppercase text-slate-800">{fc.balance > 0.5 ? 'Reste à payer' : 'Facture acquittée'}</span>
+                                                <span className={`text-2xl font-black ${fc.balance > 0.5 ? 'text-red-700' : 'text-emerald-700'}`}>{renderMoney(Math.max(0, fc.balance), currency)}</span>
+                                            </div>
+                                        </div>
+                                    );
+                                })()}
                             </div>
                         </div>
 
@@ -6412,6 +6448,297 @@
             );
         }
 
+        // ---------- Suivi des paiements (client et partenaires) ----------
+        // Enregistré dans order.fulfillment.finance. Montants calculés en MAD (devise d'origine conservée).
+        // Un paiement « payé directement par le client au prestataire » compte des deux côtés :
+        // il réduit le solde du client ET ce que DI'ALLO doit au partenaire.
+        const PAYMENT_METHODS = ['Virement bancaire', 'Espèces', 'Carte bancaire', 'Wave', 'Orange Money', 'Transfert d’argent (Wafacash, Western Union…)', 'Chèque', 'Autre'];
+        const CLIENT_PAY_STATUS = {
+            non_paye: { label: 'Non payé', cls: 'bg-red-100 text-red-700' },
+            acompte: { label: 'Acompte reçu', cls: 'bg-amber-100 text-amber-800' },
+            paye: { label: 'Payé', cls: 'bg-emerald-100 text-emerald-700' },
+            trop_percu: { label: 'Trop-perçu', cls: 'bg-purple-100 text-purple-700' },
+        };
+        const PARTNER_PAY_STATUS = {
+            a_definir: { label: 'Montant à définir', cls: 'bg-slate-100 text-slate-600' },
+            a_regler: { label: 'À régler', cls: 'bg-red-100 text-red-700' },
+            acompte: { label: 'Acompte versé', cls: 'bg-amber-100 text-amber-800' },
+            regle: { label: 'Réglé', cls: 'bg-emerald-100 text-emerald-700' },
+            direct: { label: 'Payé directement par le client', cls: 'bg-blue-100 text-blue-700' },
+        };
+        const toMAD = (amount, cur) => (Number(amount) || 0) / (EXCHANGE_RATES[cur] || 1);
+        const roundMoney = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        const sumBy = (arr, f) => arr.reduce((s, x) => s + (Number(f(x)) || 0), 0);
+        const normalizeFinance = (f) => {
+            const src = f && typeof f === 'object' ? f : {};
+            return {
+                clientPayments: Array.isArray(src.clientPayments) ? src.clientPayments : [],
+                partnerPayments: Array.isArray(src.partnerPayments) ? src.partnerPayments : [],
+                partnerDue: { ...(src.partnerDue || {}) },
+                depositRequestedMAD: src.depositRequestedMAD != null && src.depositRequestedMAD !== '' ? Number(src.depositRequestedMAD) : null,
+                balanceDueDate: src.balanceDueDate || '',
+            };
+        };
+        // Coûts partenaires connus d'après les lignes enregistrées (liste des commandes, facture).
+        const savedPartnerCosts = (order) => {
+            const st = (order.fulfillment && order.fulfillment.lines) || {};
+            const map = {};
+            orderServiceLines(order).forEach((l) => {
+                const s = st[l.key];
+                if (!s || !s.partnerId || s.partnerId === 'none' || s.status === 'annule') return;
+                const m = map[s.partnerId] = map[s.partnerId] || { cost: 0, hasCost: false, name: (s.partnerSnapshot && s.partnerSnapshot.name) || '' };
+                const c = Number(s.purchasePrice);
+                if (c > 0) { m.cost += c; m.hasCost = true; }
+            });
+            return map;
+        };
+        // costInfo (facultatif) : { partnerId: { cost, hasCost, name } } calculé à l'écran, suggestions comprises.
+        function computeOrderFinance(order, costInfo) {
+            const fin = normalizeFinance(order.fulfillment && order.fulfillment.finance);
+            const total = Number(order.total) || 0;
+            const received = sumBy(fin.clientPayments, (p) => p.amountMAD);
+            const direct = sumBy(fin.partnerPayments.filter((p) => p.payer === 'client'), (p) => p.amountMAD);
+            const paid = received + direct;
+            const balance = roundMoney(total - paid);
+            const clientStatus = paid <= 0.5 ? 'non_paye' : balance > 0.5 ? 'acompte' : balance < -0.5 ? 'trop_percu' : 'paye';
+            const costs = costInfo || savedPartnerCosts(order);
+            const ids = Array.from(new Set([...Object.keys(costs), ...Object.keys(fin.partnerDue), ...fin.partnerPayments.map((p) => p.partnerId)]));
+            const partners = ids.map((id) => {
+                const c = costs[id];
+                const override = fin.partnerDue[id];
+                const due = override != null && override !== '' ? Number(override) : (c && c.hasCost ? c.cost : null);
+                const pays = fin.partnerPayments.filter((p) => p.partnerId === id);
+                const byDiallo = sumBy(pays.filter((p) => p.payer !== 'client'), (p) => p.amountMAD);
+                const byClient = sumBy(pays.filter((p) => p.payer === 'client'), (p) => p.amountMAD);
+                const remaining = due === null ? null : roundMoney(due - byDiallo - byClient);
+                const status = due === null ? (byDiallo + byClient > 0 ? 'acompte' : 'a_definir')
+                    : remaining <= 0.5 ? (byDiallo <= 0.5 && byClient > 0 ? 'direct' : 'regle')
+                    : (byDiallo + byClient > 0 ? 'acompte' : 'a_regler');
+                return { id, name: (c && c.name) || (pays[0] && pays[0].partnerName) || 'Partenaire', due, dueOverridden: override != null && override !== '', byDiallo, byClient, remaining, status, payments: pays };
+            });
+            const totalCosts = sumBy(partners, (p) => p.due || 0);
+            const paidOut = sumBy(partners, (p) => p.byDiallo);
+            const toPay = sumBy(partners.filter((p) => p.remaining !== null && p.remaining > 0.5), (p) => p.remaining);
+            return {
+                fin, total, received, direct, paid, balance, clientStatus, partners, totalCosts, paidOut, toPay,
+                partnersOpen: partners.filter((p) => p.status === 'a_regler' || p.status === 'acompte' || p.status === 'a_definir').length,
+                margin: roundMoney(total - totalCosts), cash: roundMoney(received - paidOut),
+                depositOk: fin.depositRequestedMAD ? paid + 0.5 >= fin.depositRequestedMAD : null,
+            };
+        }
+
+        function PaymentEntryForm({ onAdd, currency, withPayer, quickAmounts, defaultMethod }) {
+            const [date, setDate] = useState(todayISO());
+            const [amount, setAmount] = useState('');
+            const [cur, setCur] = useState(EXCHANGE_RATES[currency] ? currency : 'MAD');
+            const [method, setMethod] = useState(defaultMethod || PAYMENT_METHODS[0]);
+            const [ref, setRef] = useState('');
+            const [note, setNote] = useState('');
+            const [payer, setPayer] = useState('diallo');
+            const submit = () => {
+                const a = Number(String(amount).replace(/\s/g, '').replace(',', '.'));
+                if (!(a > 0)) { alert('Indiquez un montant supérieur à 0.'); return; }
+                if (!date) { alert('Indiquez la date du paiement.'); return; }
+                onAdd({ id: 'pay' + offerUid(), date, amount: a, currency: cur, amountMAD: roundMoney(toMAD(a, cur)), method, ref: ref.trim(), note: note.trim(), recordedAt: nowLabel(), ...(withPayer ? { payer } : {}) });
+                setAmount(''); setRef(''); setNote('');
+            };
+            return (
+                <div data-payment-form="1" className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    {withPayer && (
+                        <div className="flex flex-wrap gap-2">
+                            {[['diallo', 'Réglé par DI’ALLO'], ['client', 'Payé directement par le client au prestataire']].map(([k, l]) => (
+                                <button key={k} type="button" onClick={() => setPayer(k)} className={`px-3 py-1.5 rounded-full text-xs font-bold border ${payer === k ? (k === 'client' ? 'bg-blue-600 border-blue-600 text-white' : 'bg-slate-900 border-slate-900 text-white') : 'bg-white border-slate-300 text-slate-600'}`}>{l}</button>
+                            ))}
+                        </div>
+                    )}
+                    <div className="grid grid-cols-2 md:grid-cols-6 gap-2 items-end">
+                        <OfField label="Date"><input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={ofInput + ' bg-white'} /></OfField>
+                        <OfField label="Montant"><input type="number" min="0" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0" className={ofInput + ' bg-white font-bold'} /></OfField>
+                        <OfField label="Devise">
+                            <select value={cur} onChange={(e) => setCur(e.target.value)} className={ofInput + ' bg-white'}>
+                                {Object.keys(EXCHANGE_RATES).map((c) => <option key={c} value={c}>{c}</option>)}
+                            </select>
+                        </OfField>
+                        <OfField label="Mode" className="col-span-2 md:col-span-1">
+                            <select value={method} onChange={(e) => setMethod(e.target.value)} className={ofInput + ' bg-white'}>
+                                {PAYMENT_METHODS.map((m) => <option key={m} value={m}>{m}</option>)}
+                            </select>
+                        </OfField>
+                        <OfField label="Référence"><input value={ref} onChange={(e) => setRef(e.target.value)} placeholder="N° virement, reçu…" className={ofInput + ' bg-white'} /></OfField>
+                        <button type="button" onClick={submit} className="py-2 rounded-lg bg-amber-500 hover:bg-amber-600 font-bold text-sm text-slate-900"><i className="ph ph-plus"></i> Enregistrer</button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (facultatif)" className="flex-1 min-w-[160px] p-1.5 border border-slate-200 rounded text-xs bg-white" />
+                        {(quickAmounts || []).filter((q) => q.mad > 0.5).map((q) => (
+                            <button key={q.label} type="button" onClick={() => setAmount(String(roundMoney(q.mad * (EXCHANGE_RATES[cur] || 1))))} className="text-[11px] font-bold px-2 py-1 rounded bg-white border border-slate-300 hover:bg-slate-100">{q.label} : {renderMoney(q.mad, cur)}</button>
+                        ))}
+                    </div>
+                    {cur !== 'MAD' && Number(amount) > 0 && <p className="text-[11px] text-slate-500">Soit {renderMoney(toMAD(amount, cur), 'MAD')} au taux du CRM.</p>}
+                </div>
+            );
+        }
+
+        function PaymentsList({ payments, onRemove, showPayer, currency }) {
+            if (!payments.length) return <p className="text-xs text-slate-400 italic">Aucun paiement enregistré.</p>;
+            const sorted = [...payments].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+            return (
+                <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1 pr-2">Date</th><th className="py-1 pr-2">Montant</th>{showPayer && <th className="py-1 pr-2">Payé par</th>}<th className="py-1 pr-2">Mode</th><th className="py-1 pr-2">Réf. / note</th><th></th></tr></thead>
+                        <tbody className="divide-y divide-slate-100">
+                            {sorted.map((p) => (
+                                <tr key={p.id}>
+                                    <td className="py-1.5 pr-2 whitespace-nowrap">{formatShortDateFR(p.date)}</td>
+                                    <td className="py-1.5 pr-2 font-bold whitespace-nowrap">{renderMoney(p.amountMAD, currency)}{p.currency !== currency && <span className="block text-[10px] font-normal text-slate-400">{renderMoney(toMAD(p.amount, p.currency), p.currency)} reçus</span>}</td>
+                                    {showPayer && <td className="py-1.5 pr-2"><span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${p.payer === 'client' ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-700'}`}>{p.payer === 'client' ? 'Client (direct)' : 'DI’ALLO'}</span></td>}
+                                    <td className="py-1.5 pr-2 text-xs text-slate-600">{p.method}</td>
+                                    <td className="py-1.5 pr-2 text-xs text-slate-500">{[p.ref, p.note].filter(Boolean).join(' · ') || '—'}</td>
+                                    <td className="py-1.5 text-right"><button onClick={() => onRemove(p)} title="Supprimer ce paiement" className="text-red-400 hover:text-red-600"><i className="ph ph-trash"></i></button></td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            );
+        }
+
+        const buildPaymentRequestMessage = ({ order, client, company, fc, ful, kind }) => {
+            const c = normalizeCompany(company);
+            const cur = order.currency || 'MAD';
+            const name = client ? `${client.firstName || ''} ${client.lastName || ''}`.trim() : '';
+            const amount = kind === 'acompte' ? Math.max(0, fc.fin.depositRequestedMAD - fc.paid) : Math.max(0, fc.balance);
+            const out = [];
+            out.push(`Bonjour ${name},`.replace(' ,', ','));
+            out.push('');
+            out.push(`Merci pour votre confiance. Pour votre réservation « ${order.tripName || order.id} »${ful && ful.confirmationNo ? ` (n° ${ful.confirmationNo})` : ''} :`);
+            out.push(`• Montant total : ${renderMoney(fc.total, cur)}`);
+            if (fc.paid > 0.5) out.push(`• Déjà reçu : ${renderMoney(fc.paid, cur)}`);
+            out.push(kind === 'acompte' ? `• Acompte à régler : ${renderMoney(amount, cur)}` : `• Solde à régler : ${renderMoney(amount, cur)}${fc.fin.balanceDueDate ? ` avant le ${formatShortDateFR(fc.fin.balanceDueDate)}` : ''}`);
+            if (c.rib) {
+                out.push('');
+                out.push('Coordonnées bancaires :');
+                out.push(`${c.name}${c.bank ? ' – ' + c.bank : ''}`);
+                out.push(`RIB : ${c.rib}`);
+                out.push(`Merci d’indiquer la référence ${order.id} dans le libellé du virement.`);
+            }
+            out.push('');
+            out.push('Cordialement,');
+            out.push(c.name);
+            if (c.phones) out.push(c.phones);
+            return out.join('\n');
+        };
+
+        // Onglet « Paiements » de l'écran commande
+        function OrderPaymentsSection({ order, client, company, fc, groups, onSaveFinance, onUpdateFinance, onOpenPartnersTab }) {
+            const cur = order.currency || 'MAD';
+            const fin = fc.fin;
+            const [msgKind, setMsgKind] = useState(null);
+            const addClientPayment = (p) => onSaveFinance({ ...fin, clientPayments: [...fin.clientPayments, p] }, `Paiement client de ${renderMoney(p.amountMAD, cur)} enregistré.`);
+            const removeClientPayment = (p) => { if (window.confirm(`Supprimer le paiement du ${formatShortDateFR(p.date)} (${renderMoney(p.amountMAD, cur)}) ?`)) onSaveFinance({ ...fin, clientPayments: fin.clientPayments.filter((x) => x.id !== p.id) }, 'Paiement supprimé.'); };
+            const addPartnerPayment = (row, p) => onSaveFinance({ ...fin, partnerPayments: [...fin.partnerPayments, { ...p, partnerId: row.id, partnerName: row.name }] }, `${p.payer === 'client' ? 'Paiement direct du client' : 'Règlement'} de ${renderMoney(p.amountMAD, cur)} enregistré pour ${row.name}.`, row.id);
+            const removePartnerPayment = (p) => { if (window.confirm(`Supprimer ce règlement de ${renderMoney(p.amountMAD, cur)} ?`)) onSaveFinance({ ...fin, partnerPayments: fin.partnerPayments.filter((x) => x.id !== p.id) }, 'Règlement supprimé.'); };
+            const setDue = (row, value) => {
+                const pd = { ...fin.partnerDue };
+                if (value === '' || value === null) delete pd[row.id]; else pd[row.id] = Number(value);
+                onUpdateFinance({ ...fin, partnerDue: pd }, row.id);
+            };
+            const pct = fc.total > 0 ? Math.min(100, Math.round((fc.paid / fc.total) * 100)) : 0;
+            const needDeposit = fin.depositRequestedMAD && fc.paid + 0.5 < fin.depositRequestedMAD;
+            const message = msgKind ? buildPaymentRequestMessage({ order, client, company, fc, ful: order.fulfillment, kind: msgKind }) : '';
+            const groupRows = fc.partners;
+            return (
+                <div className="space-y-6 no-print">
+                    {/* Paiements du client */}
+                    <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                        <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-100 pb-2">
+                            <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-hand-coins text-emerald-600"></i> Paiements du client</h3>
+                            <span className={`text-xs font-black px-3 py-1 rounded-full ${CLIENT_PAY_STATUS[fc.clientStatus].cls}`}>{CLIENT_PAY_STATUS[fc.clientStatus].label}</span>
+                        </div>
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200"><p className="text-[11px] uppercase font-bold text-slate-400">Total commande</p><p className="text-xl font-black">{renderMoney(fc.total, cur)}</p></div>
+                            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200"><p className="text-[11px] uppercase font-bold text-emerald-700">Encaissé par DI’ALLO</p><p className="text-xl font-black text-emerald-800">{renderMoney(fc.received, cur)}</p></div>
+                            <div className="p-3 rounded-xl bg-blue-50 border border-blue-200"><p className="text-[11px] uppercase font-bold text-blue-700">Payé directement aux prestataires</p><p className="text-xl font-black text-blue-800">{renderMoney(fc.direct, cur)}</p></div>
+                            <div className={`p-3 rounded-xl border ${fc.balance > 0.5 ? 'bg-red-50 border-red-200' : 'bg-emerald-50 border-emerald-200'}`}><p className={`text-[11px] uppercase font-bold ${fc.balance > 0.5 ? 'text-red-700' : 'text-emerald-700'}`}>{fc.balance < -0.5 ? 'Trop-perçu' : 'Reste à encaisser'}</p><p className={`text-xl font-black ${fc.balance > 0.5 ? 'text-red-700' : 'text-emerald-800'}`}>{renderMoney(Math.abs(fc.balance), cur)}</p></div>
+                        </div>
+                        <div>
+                            <div className="h-2.5 rounded-full bg-slate-100 overflow-hidden"><div className="h-full bg-emerald-500" style={{ width: pct + '%' }}></div></div>
+                            <p className="text-[11px] text-slate-500 mt-1">{pct} % du total réglé{fc.direct > 0.5 ? ' (paiements directs aux prestataires compris)' : ''}.</p>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                            <OfField label="Acompte demandé (MAD)" hint={fin.depositRequestedMAD ? (fc.depositOk ? 'Acompte reçu ✓' : `Manque ${renderMoney(Math.max(0, fin.depositRequestedMAD - fc.paid), cur)}`) : 'Facultatif'}>
+                                <div className="flex gap-1">
+                                    <input type="number" min="0" value={fin.depositRequestedMAD === null ? '' : fin.depositRequestedMAD} onChange={(e) => onUpdateFinance({ ...fin, depositRequestedMAD: e.target.value === '' ? null : Number(e.target.value) })} className={ofInput} />
+                                    {[30, 50].map((p) => <button key={p} type="button" onClick={() => onUpdateFinance({ ...fin, depositRequestedMAD: roundMoney(fc.total * p / 100) })} className="px-2 text-xs font-bold rounded-lg bg-slate-100 hover:bg-slate-200 whitespace-nowrap">{p} %</button>)}
+                                </div>
+                            </OfField>
+                            <OfField label="Solde à régler avant le"><input type="date" value={fin.balanceDueDate} onChange={(e) => onUpdateFinance({ ...fin, balanceDueDate: e.target.value })} className={ofInput} /></OfField>
+                            <div className="flex gap-2">
+                                {needDeposit && <button type="button" onClick={() => setMsgKind('acompte')} className="flex-1 py-2 rounded-lg text-sm font-bold bg-amber-100 text-amber-900 hover:bg-amber-200"><i className="ph ph-chat-circle-text"></i> Demander l’acompte</button>}
+                                {fc.balance > 0.5 && <button type="button" onClick={() => setMsgKind('solde')} className="flex-1 py-2 rounded-lg text-sm font-bold bg-slate-100 text-slate-800 hover:bg-slate-200"><i className="ph ph-chat-circle-text"></i> Demander le solde</button>}
+                            </div>
+                        </div>
+                        {msgKind && (
+                            <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/50 space-y-2">
+                                <textarea readOnly rows={10} value={message} className="w-full p-3 bg-white border border-slate-200 rounded-lg text-xs font-mono leading-relaxed" />
+                                <div className="flex flex-wrap gap-2">
+                                    <button onClick={() => { if (!client || !client.phone) { alert('Le client n’a pas de numéro de téléphone.'); return; } window.open(whatsappUrl(client.phone, message), '_blank'); }} className="px-3 py-2 rounded-lg text-sm font-bold bg-emerald-600 text-white"><i className="ph ph-whatsapp-logo"></i> WhatsApp</button>
+                                    <button onClick={() => { if (!client || !client.email) { alert('Le client n’a pas d’e-mail.'); return; } window.location.href = mailtoUrl(client.email, `Règlement de votre réservation – ${order.id}`, message); }} className="px-3 py-2 rounded-lg text-sm font-bold bg-blue-600 text-white"><i className="ph ph-envelope-simple"></i> E-mail</button>
+                                    <button onClick={() => navigator.clipboard && navigator.clipboard.writeText(message)} className="px-3 py-2 rounded-lg text-sm font-bold bg-slate-100"><i className="ph ph-copy"></i> Copier</button>
+                                    <button onClick={() => setMsgKind(null)} className="px-3 py-2 rounded-lg text-sm text-slate-500 ml-auto">Fermer</button>
+                                </div>
+                            </div>
+                        )}
+                        <PaymentsList payments={fin.clientPayments} onRemove={removeClientPayment} currency={cur} />
+                        <PaymentEntryForm currency={cur} onAdd={addClientPayment}
+                            quickAmounts={[{ label: 'Acompte', mad: needDeposit ? fin.depositRequestedMAD - fc.paid : 0 }, { label: 'Solde', mad: fc.balance }]} />
+                        {fc.direct > 0.5 && <p className="text-[11px] text-blue-700">Les paiements faits directement par le client aux prestataires ({renderMoney(fc.direct, cur)}) se saisissent dans la partie Partenaires ci-dessous ; ils sont déjà déduits du solde.</p>}
+                    </div>
+
+                    {/* Règlements des partenaires */}
+                    <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                        <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-100 pb-2">
+                            <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-handshake text-amber-600"></i> Règlements des partenaires</h3>
+                            <span className="text-xs text-slate-500">Reste à régler : <strong className="text-slate-800">{renderMoney(fc.toPay, cur)}</strong></span>
+                        </div>
+                        {groupRows.length === 0 && <p className="text-sm text-slate-500">Aucun partenaire sur cette commande. <button onClick={onOpenPartnersTab} className="underline font-bold">Attribuer les partenaires</button></p>}
+                        {groupRows.map((row) => {
+                            const g = groups.find((x) => x.partner.id === row.id);
+                            return (
+                                <div key={row.id} className="rounded-xl border border-slate-200 p-4 space-y-3">
+                                    <div className="flex flex-wrap justify-between items-start gap-2">
+                                        <div className="min-w-0">
+                                            <p className="font-black">{row.name}</p>
+                                            {g && <p className="text-xs text-slate-500">{g.lines.map((l) => l.label).join(' · ')}</p>}
+                                        </div>
+                                        <span className={`text-[11px] font-black px-2.5 py-1 rounded-full ${PARTNER_PAY_STATUS[row.status].cls}`}>{PARTNER_PAY_STATUS[row.status].label}</span>
+                                    </div>
+                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3 items-end">
+                                        <OfField label="Montant dû (MAD)" hint={row.dueOverridden ? 'Montant saisi' : (row.due !== null ? 'Somme des coûts partenaire' : 'Saisissez le coût partenaire')}>
+                                            <input type="number" min="0" value={row.due === null ? '' : row.due} onChange={(e) => setDue(row, e.target.value)} placeholder="À définir" className={ofInput + ' font-bold'} />
+                                        </OfField>
+                                        <div><p className="text-[11px] uppercase font-bold text-slate-400">Réglé par DI’ALLO</p><p className="font-black">{renderMoney(row.byDiallo, cur)}</p></div>
+                                        <div><p className="text-[11px] uppercase font-bold text-blue-500">Payé par le client</p><p className="font-black text-blue-700">{renderMoney(row.byClient, cur)}</p></div>
+                                        <div><p className="text-[11px] uppercase font-bold text-slate-400">Reste à régler</p><p className={`font-black ${row.remaining > 0.5 ? 'text-red-600' : 'text-emerald-700'}`}>{row.remaining === null ? '—' : renderMoney(Math.max(0, row.remaining), cur)}</p></div>
+                                    </div>
+                                    <PaymentsList payments={row.payments} onRemove={removePartnerPayment} showPayer currency={cur} />
+                                    <PaymentEntryForm currency="MAD" withPayer onAdd={(p) => addPartnerPayment(row, p)}
+                                        quickAmounts={[{ label: 'Acompte 30 %', mad: row.due ? row.due * 0.3 : 0 }, { label: 'Reste', mad: row.remaining || 0 }]} />
+                                </div>
+                            );
+                        })}
+                    </div>
+
+                    {/* Bilan interne */}
+                    <div className="bg-slate-900 text-white p-5 rounded-2xl grid grid-cols-2 md:grid-cols-4 gap-4">
+                        <div><p className="text-[11px] uppercase font-bold text-slate-400">Prix client</p><p className="text-lg font-black">{renderMoney(fc.total, cur)}</p></div>
+                        <div><p className="text-[11px] uppercase font-bold text-slate-400">Coûts partenaires</p><p className="text-lg font-black">{renderMoney(fc.totalCosts, cur)}</p>{fc.partners.some((p) => p.due === null) && <p className="text-[10px] text-amber-400">certains coûts à définir</p>}</div>
+                        <div><p className="text-[11px] uppercase font-bold text-amber-400">Marge estimée</p><p className="text-lg font-black text-amber-400">{renderMoney(fc.margin, cur)}</p></div>
+                        <div><p className="text-[11px] uppercase font-bold text-slate-400">Trésorerie de la commande</p><p className={`text-lg font-black ${fc.cash < 0 ? 'text-red-400' : 'text-emerald-400'}`}>{renderMoney(fc.cash, cur)}</p><p className="text-[10px] text-slate-400">encaissé − versé aux partenaires</p></div>
+                    </div>
+                </div>
+            );
+        }
+
         function OrderFulfillmentView({ orderId, orders, saveOrders, clients, catalog, saveCatalog, company, logoUrl, onBack }) {
             const order = orders.find((o) => o.id === orderId);
             const [ful, setFul] = useState(() => (order ? normalizeFulfillment(order) : null));
@@ -6497,6 +6824,26 @@
                 persist(stripDocIds(fulRef.current, docs.map((d) => d.id)), 'Documents supprimés.');
             };
             const tripOver = !!order.dateOut && order.dateOut < todayISO();
+
+            // ----- Paiements -----
+            // Coût par partenaire calculé sur les lignes à l'écran (partenaires suggérés compris)
+            const costInfo = {};
+            groups.forEach((g) => {
+                let cost = 0, hasCost = false;
+                g.lines.forEach((l) => { const c = Number(lineState(l.key).purchasePrice); if (c > 0) { cost += c; hasCost = true; } });
+                costInfo[g.partner.id] = { cost, hasCost, name: g.partner.name };
+            });
+            const fc = computeOrderFinance({ ...order, fulfillment: ful }, costInfo);
+            // Un règlement ou un montant dû fixe le partenaire suggéré sur ses lignes
+            const fixPartner = (cur, partnerId) => {
+                const g = groups.find((x) => x.partner.id === partnerId);
+                if (!g) return cur;
+                const next = { ...cur, lines: { ...cur.lines } };
+                g.lines.forEach((l) => { const st = { ...emptyLineState(), ...(next.lines[l.key] || {}) }; if (!st.partnerId) next.lines[l.key] = { ...st, partnerId: g.partner.id, partnerSnapshot: snapshotOf(g.partner) }; });
+                return next;
+            };
+            const saveFinance = (finance, msg, partnerId) => { const cur = fulRef.current; persist(fixPartner({ ...cur, finance }, partnerId), msg); };
+            const updateFinance = (finance, partnerId) => { setFul((cur) => fixPartner({ ...cur, finance }, partnerId)); setDirty(true); };
 
             const messageFor = (g) => (ful.partnerMessages[g.partner.id] != null ? ful.partnerMessages[g.partner.id] : buildPartnerMessage({ partner: g.partner, lines: g.lines, order, client, ful, company, docs: selectedDocsFor(g) }));
             const subjectFor = (g) => `Commande ${normalizeCompany(company).name} – ${order.id}${order.dateIn ? ' – ' + formatShortDateFR(order.dateIn) : ''}`;
@@ -6590,12 +6937,16 @@
 
                     {toast && <div className="fixed bottom-6 left-1/2 -translate-x-1/2 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-[80] text-sm font-bold no-print max-w-[90vw]"><i className="ph ph-check-circle"></i> {toast}</div>}
 
-                    <div className="flex gap-2 mb-6 no-print">
+                    <div className="flex flex-wrap gap-2 mb-6 no-print">
                         <button onClick={() => setTab('partners')} className={`px-4 py-2 rounded-xl font-bold text-sm ${tab === 'partners' ? 'bg-amber-500 text-slate-900' : 'bg-white border border-slate-200 text-slate-600'}`}>1. Commandes aux partenaires</button>
                         <button onClick={() => setTab('client')} className={`px-4 py-2 rounded-xl font-bold text-sm ${tab === 'client' ? 'bg-amber-500 text-slate-900' : 'bg-white border border-slate-200 text-slate-600'}`}>2. Confirmation client</button>
+                        <button onClick={() => setTab('payments')} className={`px-4 py-2 rounded-xl font-bold text-sm flex items-center gap-1 ${tab === 'payments' ? 'bg-amber-500 text-slate-900' : 'bg-white border border-slate-200 text-slate-600'}`}>3. Paiements <span className={`text-[10px] px-1.5 py-0.5 rounded ${CLIENT_PAY_STATUS[fc.clientStatus].cls}`}>{CLIENT_PAY_STATUS[fc.clientStatus].label}</span></button>
                     </div>
 
-                    <div className="grid grid-cols-1 xl:grid-cols-5 gap-6 no-print">
+                    {tab === 'payments' && <OrderPaymentsSection order={order} client={client} company={company} fc={fc} groups={groups}
+                        onSaveFinance={saveFinance} onUpdateFinance={updateFinance} onOpenPartnersTab={() => setTab('partners')} />}
+
+                    <div className={`grid grid-cols-1 xl:grid-cols-5 gap-6 no-print ${tab === 'payments' ? 'hidden' : ''}`}>
                         {/* Colonne gauche : client + prestations */}
                         <div className="xl:col-span-3 space-y-6">
                             <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 space-y-3">
