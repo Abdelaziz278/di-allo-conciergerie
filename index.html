@@ -6805,10 +6805,15 @@
             orders.forEach((o) => {
                 const fin = normalizeFinance(o.fulfillment && o.fulfillment.finance);
                 const cname = clientNameOf(clients, o.clientId);
-                const feeRatio = Number(o.total) > 0 ? (Number(o.finalFee) || 0) / Number(o.total) : 0;
+                // Marge de la commande = prix de vente − prix d'achat partenaires (honoraires compris),
+                // répartie sur ce que le client a payé à DI'ALLO (hors paiements directs aux partenaires).
+                const f = computeOrderFinance(o);
+                const viaDiallo = f.total - f.direct;
+                const marginRatio = viaDiallo > 0.5 ? Math.min(1, Math.max(0, f.margin) / viaDiallo) : 0;
+                const marginKnown = f.partners.length > 0 && f.partners.every((x) => x.due !== null);
                 fin.clientPayments.forEach((p) => rows.push({
                     id: p.id, date: p.date, type: 'encaissement', label: `${cname} · ${o.tripName || o.id}`, counterpart: cname, clientId: o.clientId,
-                    orderId: o.id, tripName: o.tripName || '', amount: p.amountMAD, inflow: p.amountMAD, outflow: 0, fees: roundMoney(p.amountMAD * feeRatio),
+                    orderId: o.id, tripName: o.tripName || '', amount: p.amountMAD, inflow: p.amountMAD, outflow: 0, margin: roundMoney(p.amountMAD * marginRatio), marginKnown,
                     method: p.method, ref: p.ref, note: p.note, currency: p.currency, origAmount: p.amount,
                 }));
                 fin.partnerPayments.forEach((p) => {
@@ -6816,13 +6821,13 @@
                     rows.push({
                         id: p.id, date: p.date, type: direct ? 'direct' : 'reglement', label: `${p.partnerName || 'Partenaire'} · ${o.tripName || o.id}`,
                         counterpart: p.partnerName || 'Partenaire', clientId: o.clientId, orderId: o.id, tripName: o.tripName || '', amount: p.amountMAD,
-                        inflow: 0, outflow: direct ? 0 : p.amountMAD, fees: 0, method: p.method, ref: p.ref, note: p.note, currency: p.currency, origAmount: p.amount,
+                        inflow: 0, outflow: direct ? 0 : p.amountMAD, margin: 0, method: p.method, ref: p.ref, note: p.note, currency: p.currency, origAmount: p.amount,
                     });
                 });
             });
             expenses.forEach((e) => rows.push({
                 id: e.id, date: e.date, type: 'depense', label: `${e.category} · ${e.label}`, counterpart: e.supplier || '', category: e.category, expenseLabel: e.label,
-                orderId: e.orderId || '', tripName: '', amount: e.amountMAD, inflow: 0, outflow: e.amountMAD, fees: 0,
+                orderId: e.orderId || '', tripName: '', amount: e.amountMAD, inflow: 0, outflow: e.amountMAD, margin: 0,
                 method: e.method, ref: e.ref, note: e.note, currency: e.currency, origAmount: e.amount, receipt: e.receipt || null,
             }));
             return rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.type.localeCompare(b.type));
@@ -6835,13 +6840,21 @@
         };
         const summarize = (rows) => {
             const enc = sumBy(rows.filter((r) => r.type === 'encaissement'), (r) => r.amount);
-            const fees = sumBy(rows.filter((r) => r.type === 'encaissement'), (r) => r.fees);
+            const margin = sumBy(rows.filter((r) => r.type === 'encaissement'), (r) => r.margin);
+            const unknown = Array.from(new Set(rows.filter((r) => r.type === 'encaissement' && !r.marginKnown).map((r) => r.orderId)));
             const reg = sumBy(rows.filter((r) => r.type === 'reglement'), (r) => r.amount);
             const dep = sumBy(rows.filter((r) => r.type === 'depense'), (r) => r.amount);
             const dir = sumBy(rows.filter((r) => r.type === 'direct'), (r) => r.amount);
-            return { enc: roundMoney(enc), fees: roundMoney(fees), reg: roundMoney(reg), dep: roundMoney(dep), dir: roundMoney(dir), result: roundMoney(enc - reg - dep) };
+            return { enc: roundMoney(enc), margin: roundMoney(margin), unknown, reg: roundMoney(reg), dep: roundMoney(dep), dir: roundMoney(dir), result: roundMoney(enc - reg - dep), gain: roundMoney(margin - dep) };
         };
-        const caBaseValue = (s, acc) => (acc.caBase === 'honoraires' ? s.fees : s.enc);
+        // Achat-revente avec marge : le chiffre d'affaires est le prix de vente encaissé (pas seulement la marge).
+        const caBaseValue = (s) => s.enc;
+        // Marge par commande (date de la commande)
+        const orderMargins = (orders, clients, period) => orders.filter((o) => inPeriod(o.date, period)).map((o) => {
+            const f = computeOrderFinance(o);
+            const known = f.partners.length > 0 && f.partners.every((x) => x.due !== null);
+            return { id: o.id, date: o.date, client: clientNameOf(clients, o.clientId), trip: o.tripName || '', total: f.total, fee: Number(o.finalFee) || 0, costs: f.totalCosts, margin: f.margin, pct: f.total > 0 ? Math.round((f.margin / f.total) * 1000) / 10 : 0, known, received: f.received, direct: f.direct };
+        }).sort((a, b) => String(b.date).localeCompare(String(a.date)));
 
         // ---------- Générateur de fichiers Excel (.xlsx) sans dépendance ----------
         const XlsxWriter = (() => {
@@ -6916,7 +6929,8 @@
             const year = period.kind === 'all' ? new Date().getFullYear() : period.year;
             const yearRows = all.filter((r) => inPeriod(r.date, { kind: 'year', year }));
             const ys = summarize(yearRows);
-            const baseLabel = acc.caBase === 'honoraires' ? 'Honoraires encaissés (estimés au prorata)' : 'Total encaissé par DI’ALLO';
+            const baseLabel = 'Prix de vente encaissé par DI’ALLO (achat-revente avec marge)';
+            const om = orderMargins(orders, clients, period);
             const synth = [
                 [{ bold: `${c.name} — Comptabilité ${periodLabel(period)}` }],
                 [`ICE : ${c.ice || '—'}`],
@@ -6924,32 +6938,34 @@
                 [],
                 ['Rubrique', 'Montant (MAD)'],
                 ['Encaissements clients', { money: s.enc }],
-                ['dont honoraires (estimés au prorata de chaque commande)', { money: s.fees }],
+                ['dont marge estimée (marges + honoraires, au prorata des paiements)', { money: s.margin }],
                 ['Règlements aux partenaires', { money: s.reg }],
                 ['Dépenses de l’entreprise', { money: s.dep }],
                 [{ bold: 'Résultat de trésorerie (encaissements − règlements − dépenses)' }, { boldMoney: s.result }],
                 ['Paiements faits directement par les clients aux partenaires (hors caisse, pour information)', { money: s.dir }],
+                [{ bold: 'Gain estimé (marge − dépenses)' }, { boldMoney: s.gain }],
                 [],
                 [{ bold: 'Auto-entrepreneur — base retenue pour le chiffre d’affaires' }, baseLabel],
-                ['Chiffre d’affaires de la période (base retenue)', { money: caBaseValue(s, acc) }],
-                [`Impôt estimé (${acc.irRate} % du chiffre d’affaires retenu)`, { money: caBaseValue(s, acc) * acc.irRate / 100 }],
-                [`Cumul ${year} (base retenue)`, { money: caBaseValue(ys, acc) }],
+                ['Chiffre d’affaires de la période (encaissé)', { money: caBaseValue(s) }],
+                [`Impôt estimé (${acc.irRate} % du chiffre d’affaires encaissé)`, { money: caBaseValue(s) * acc.irRate / 100 }],
+                [`Cumul ${year} (encaissé)`, { money: caBaseValue(ys) }],
                 [`Plafond annuel`, { money: acc.plafond }],
                 [],
-                ['Chiffres calculés par le CRM DI’ALLO à partir des paiements saisis. À vérifier par le comptable, notamment la base du chiffre d’affaires (débours).'],
+                ['Chiffres calculés par le CRM DI’ALLO à partir des paiements saisis. Marge = prix de vente − prix d’achat partenaires saisis dans les commandes. À vérifier par le comptable.'],
+                ...(s.unknown.length ? [[`Attention : ${s.unknown.length} commande(s) sans prix d’achat complet, leur marge est surestimée : ${s.unknown.join(', ')}`]] : []),
             ];
             const enc = rows.filter((r) => r.type === 'encaissement');
             const reg = rows.filter((r) => r.type === 'reglement');
             const dir = rows.filter((r) => r.type === 'direct');
             const dep = rows.filter((r) => r.type === 'depense');
             const invoices = orders.filter((o) => o.invoice && inPeriod(o.invoice.date, period)).sort((a, b) => String(a.invoice.no).localeCompare(String(b.invoice.no)));
-            const quarterly = [1, 2, 3, 4].map((q) => { const qs = summarize(all.filter((r) => inPeriod(r.date, { kind: 'quarter', year, quarter: q }))); const b = caBaseValue(qs, acc); return [`T${q} ${year}`, { money: qs.enc }, { money: qs.fees }, { money: b }, { money: b * acc.irRate / 100 }]; });
+            const quarterly = [1, 2, 3, 4].map((q) => { const qs = summarize(all.filter((r) => inPeriod(r.date, { kind: 'quarter', year, quarter: q }))); const b = caBaseValue(qs); return [`T${q} ${year}`, { money: qs.enc }, { money: qs.margin }, { money: b }, { money: b * acc.irRate / 100 }]; });
             return XlsxWriter.build([
                 { name: 'Synthèse', rows: synth, widths: [78, 38], headerRow: 4 },
                 { name: 'Encaissements', headerRow: 0, widths: [12, 26, 22, 34, 22, 18, 10, 14, 14, 16, 30], rows: [
-                    ['Date', 'Client', 'Commande', 'Dossier', 'Mode', 'Référence', 'Devise', 'Montant reçu', 'Montant MAD', 'dont honoraires', 'Note'],
-                    ...enc.map((r) => [{ date: r.date }, r.counterpart, r.orderId, r.tripName, r.method, r.ref, r.currency, { money: r.origAmount }, { money: r.amount }, { money: r.fees }, r.note]),
-                    [{ bold: 'Total' }, '', '', '', '', '', '', '', { boldMoney: s.enc }, { boldMoney: s.fees }],
+                    ['Date', 'Client', 'Commande', 'Dossier', 'Mode', 'Référence', 'Devise', 'Montant reçu', 'Montant MAD', 'dont marge ≈', 'Note'],
+                    ...enc.map((r) => [{ date: r.date }, r.counterpart, r.orderId, r.tripName, r.method, r.ref, r.currency, { money: r.origAmount }, { money: r.amount }, { money: r.margin }, r.note]),
+                    [{ bold: 'Total' }, '', '', '', '', '', '', '', { boldMoney: s.enc }, { boldMoney: s.margin }],
                 ] },
                 { name: 'Règlements partenaires', headerRow: 0, widths: [12, 28, 22, 34, 22, 18, 14, 30], rows: [
                     ['Date', 'Partenaire', 'Commande', 'Dossier', 'Mode', 'Référence', 'Montant MAD', 'Note'],
@@ -6967,14 +6983,19 @@
                     [{ bold: 'Total' }, '', '', '', '', '', { boldMoney: s.dep }],
                 ] },
                 { name: 'Factures', headerRow: 0, widths: [16, 12, 26, 22, 34, 14, 14, 14, 14, 14, 14], rows: [
-                    ['N° facture', 'Date', 'Client', 'Commande', 'Dossier', 'Prestations', 'Honoraires', 'Total', 'Encaissé', 'Payé direct', 'Reste dû'],
-                    ...invoices.map((o) => { const f = computeOrderFinance(o); return [o.invoice.no, { date: o.invoice.date }, clientNameOf(clients, o.clientId), o.id, o.tripName || '', { money: o.subTotal || 0 }, { money: o.finalFee || 0 }, { money: o.total || 0 }, { money: f.received }, { money: f.direct }, { money: Math.max(0, f.balance) }]; }),
+                    ['N° facture', 'Date', 'Client', 'Commande', 'Dossier', 'Total facturé', 'dont honoraires', 'Encaissé', 'Payé direct', 'Reste dû'],
+                    ...invoices.map((o) => { const f = computeOrderFinance(o); return [o.invoice.no, { date: o.invoice.date }, clientNameOf(clients, o.clientId), o.id, o.tripName || '', { money: o.total || 0 }, { money: o.finalFee || 0 }, { money: f.received }, { money: f.direct }, { money: Math.max(0, f.balance) }]; }),
+                ] },
+                { name: 'Marges par commande', headerRow: 0, widths: [12, 22, 26, 34, 14, 14, 16, 14, 10, 30], rows: [
+                    ['Date', 'Commande', 'Client', 'Dossier', 'Prix de vente', 'dont honoraires', 'Prix d’achat partenaires', 'Marge', 'Marge %', 'Remarque'],
+                    ...om.map((m) => [{ date: m.date }, m.id, m.client, m.trip, { money: m.total }, { money: m.fee }, { money: m.costs }, { money: m.margin }, m.pct, m.known ? '' : 'Prix d’achat manquant : marge surestimée']),
+                    [{ bold: 'Total' }, '', '', '', { boldMoney: sumBy(om, (m) => m.total) }, { boldMoney: sumBy(om, (m) => m.fee) }, { boldMoney: sumBy(om, (m) => m.costs) }, { boldMoney: sumBy(om, (m) => m.margin) }],
                 ] },
                 { name: 'Déclaration trimestrielle', headerRow: 0, widths: [14, 22, 22, 26, 20], rows: [
-                    ['Trimestre', 'Total encaissé', 'Honoraires estimés', 'CA (base retenue)', `Impôt estimé (${acc.irRate} %)`],
+                    ['Trimestre', 'Total encaissé', 'Marge estimée', 'CA à déclarer (encaissé)', `Impôt estimé (${acc.irRate} %)`],
                     ...quarterly,
                     [],
-                    [`Base retenue : ${baseLabel}. Plafond annuel : ${acc.plafond} MAD. À vérifier avec le comptable avant déclaration.`],
+                    [`Base : ${baseLabel}. Plafond annuel : ${acc.plafond} MAD. À vérifier avec le comptable avant déclaration.`],
                 ] },
             ]);
         }
@@ -7063,7 +7084,9 @@
             const s = summarize(rows);
             const yearRows = ledger.filter((r) => inPeriod(r.date, { kind: 'year', year: period.year }));
             const ys = summarize(yearRows);
-            const yearBase = caBaseValue(ys, acc);
+            const yearBase = caBaseValue(ys);
+            const margins = orderMargins(orders, clients, period);
+            const [showAllMargins, setShowAllMargins] = useState(false);
             const pctPlafond = acc.plafond > 0 ? Math.round((yearBase / acc.plafond) * 100) : 0;
             const outstanding = orders.map((o) => computeOrderFinance(o));
             const toCollect = sumBy(outstanding.filter((f) => f.balance > 0.5), (f) => f.balance);
@@ -7138,12 +7161,39 @@
                     {tab === 'dashboard' && (
                         <div className="space-y-6">
                             <p className="text-sm font-bold text-slate-500">{periodLabel(period)}</p>
-                            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-                                <Kpi label="Encaissé" value={s.enc} cls="bg-emerald-50 border-emerald-200 text-emerald-900" sub={`dont honoraires ≈ ${renderMoney(s.fees, 'MAD')}`} />
-                                <Kpi label="Réglé aux partenaires" value={s.reg} cls="bg-amber-50 border-amber-200 text-amber-900" />
+                            <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
+                                <Kpi label="Encaissé (chiffre d’affaires)" value={s.enc} cls="bg-emerald-50 border-emerald-200 text-emerald-900" sub="prix de vente payé par tes clients" />
+                                <Kpi label="Ta marge" value={s.margin} cls="bg-amber-100 border-amber-300 text-amber-950" sub="marges + honoraires, au prorata des paiements" />
+                                <Kpi label="Ton gain" value={s.gain} cls="bg-slate-900 border-slate-900 text-white" sub="ta marge − tes dépenses" />
+                                <Kpi label="Réglé aux partenaires" value={s.reg} cls="bg-white border-slate-200 text-slate-800" sub={`trésorerie : ${renderMoney(s.result, 'MAD')}`} />
                                 <Kpi label="Dépenses" value={s.dep} cls="bg-red-50 border-red-200 text-red-900" />
-                                <Kpi label="Résultat de trésorerie" value={s.result} cls="bg-slate-900 border-slate-900 text-white" sub="encaissé − partenaires − dépenses" />
                                 <Kpi label="Payé direct aux partenaires" value={s.dir} cls="bg-blue-50 border-blue-200 text-blue-900" sub="hors caisse, pour information" />
+                            </div>
+                            {s.unknown.length > 0 && <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2"><i className="ph ph-warning"></i> {s.unknown.length} commande(s) payée(s) sans prix d’achat partenaire complet : leur marge est surestimée. Renseigne le « Coût partenaire » dans l’onglet « 1. Commandes aux partenaires » de la commande ({s.unknown.join(', ')}).</p>}
+
+                            {/* Marge par commande */}
+                            <div className="bg-white p-5 rounded-2xl border border-slate-200" data-margins="1">
+                                <h3 className="font-bold text-lg mb-1 flex items-center gap-2"><i className="ph ph-trend-up text-amber-600"></i> Marge par commande — {periodLabel(period)}</h3>
+                                <p className="text-[11px] text-slate-500 mb-3">Marge = prix de vente au client − prix d’achat de tes partenaires (honoraires compris). Commandes classées par date de commande.</p>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-sm">
+                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1 pr-2">Commande</th><th className="py-1 pr-2 text-right">Vendu</th><th className="py-1 pr-2 text-right">Prix d’achat</th><th className="py-1 pr-2 text-right">Marge</th><th className="py-1 text-right">%</th></tr></thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {margins.length === 0 && <tr><td colSpan="5" className="py-4 text-center text-slate-400">Aucune commande sur cette période.</td></tr>}
+                                            {(showAllMargins ? margins : margins.slice(0, 10)).map((m) => (
+                                                <tr key={m.id}>
+                                                    <td className="py-1.5 pr-2"><button onClick={() => onNavigate('order-fulfillment', { orderId: m.id })} className="font-medium text-left hover:underline">{m.client} · {m.trip}</button><p className="text-[11px] text-slate-400">{formatShortDateFR(m.date)} · {m.id}{!m.known && <span className="text-amber-700 font-bold"> · prix d’achat manquant</span>}</p></td>
+                                                    <td className="py-1.5 pr-2 text-right whitespace-nowrap">{renderMoney(m.total, 'MAD')}</td>
+                                                    <td className="py-1.5 pr-2 text-right whitespace-nowrap">{m.known || m.costs ? renderMoney(m.costs, 'MAD') : '?'}</td>
+                                                    <td className={`py-1.5 pr-2 text-right font-bold whitespace-nowrap ${m.known ? 'text-emerald-700' : 'text-amber-700'}`}>{renderMoney(m.margin, 'MAD')}</td>
+                                                    <td className="py-1.5 text-right text-xs">{String(m.pct).replace('.', ',')} %</td>
+                                                </tr>
+                                            ))}
+                                            {margins.length > 0 && <tr className="font-black"><td className="py-2">Total ({margins.length})</td><td className="py-2 text-right whitespace-nowrap">{renderMoney(sumBy(margins, (m) => m.total), 'MAD')}</td><td className="py-2 text-right whitespace-nowrap">{renderMoney(sumBy(margins, (m) => m.costs), 'MAD')}</td><td className="py-2 text-right whitespace-nowrap">{renderMoney(sumBy(margins, (m) => m.margin), 'MAD')}</td><td className="py-2 text-right text-xs">{String(sumBy(margins, (m) => m.total) > 0 ? Math.round(sumBy(margins, (m) => m.margin) / sumBy(margins, (m) => m.total) * 1000) / 10 : 0).replace('.', ',')} %</td></tr>}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                {margins.length > 10 && <button onClick={() => setShowAllMargins(!showAllMargins)} className="mt-2 text-xs font-bold underline text-slate-500">{showAllMargins ? 'Réduire' : `Voir les ${margins.length} commandes`}</button>}
                             </div>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div className="p-4 rounded-2xl bg-white border border-slate-200 flex justify-between items-center"><div><p className="text-[11px] uppercase font-bold text-slate-400">Reste à encaisser (toutes commandes)</p><p className="text-xl font-black text-red-600">{renderMoney(toCollect, 'MAD')}</p></div><button onClick={() => onNavigate('orders')} className="text-xs font-bold underline text-slate-500">Voir les commandes</button></div>
@@ -7155,11 +7205,6 @@
                                 <div className="flex flex-wrap justify-between items-center gap-2">
                                     <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-bank text-amber-600"></i> Auto-entrepreneur {period.year}</h3>
                                     <div className="flex flex-wrap gap-2 items-center text-xs">
-                                        <span className="text-slate-500">Base du chiffre d’affaires :</span>
-                                        <select value={acc.caBase} onChange={(e) => saveAcc({ caBase: e.target.value })} className="p-1.5 border border-slate-200 rounded-lg bg-white text-xs">
-                                            <option value="encaisse">Tout l’encaissé (prudent)</option>
-                                            <option value="honoraires">Honoraires seulement</option>
-                                        </select>
                                         <span className="text-slate-500">Plafond</span><input type="number" value={acc.plafond} onChange={(e) => saveAcc({ plafond: Number(e.target.value) || 0 })} className="w-28 p-1.5 border border-slate-200 rounded-lg text-xs" />
                                         <span className="text-slate-500">Taux</span><input type="number" step="0.1" value={acc.irRate} onChange={(e) => saveAcc({ irRate: Number(e.target.value) || 0 })} className="w-16 p-1.5 border border-slate-200 rounded-lg text-xs" /><span className="text-slate-500">%</span>
                                     </div>
@@ -7167,19 +7212,19 @@
                                 <div>
                                     <div className="flex justify-between text-sm mb-1"><span>Chiffre d’affaires {period.year} : <strong>{renderMoney(yearBase, 'MAD')}</strong></span><span className={pctPlafond >= 100 ? 'text-red-600 font-black' : pctPlafond >= 80 ? 'text-amber-700 font-black' : 'text-slate-500'}>{pctPlafond} % du plafond de {renderMoney(acc.plafond, 'MAD')}</span></div>
                                     <div className="h-3 rounded-full bg-slate-100 overflow-hidden"><div className={`h-full ${pctPlafond >= 100 ? 'bg-red-500' : pctPlafond >= 80 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: Math.min(100, pctPlafond) + '%' }}></div></div>
-                                    {pctPlafond >= 80 && <p className="text-xs mt-2 text-red-700 font-bold"><i className="ph ph-warning"></i> {pctPlafond >= 100 ? 'Plafond dépassé' : 'Plafond bientôt atteint'} : parles-en à ton comptable (base des débours, passage en société).</p>}
+                                    {pctPlafond >= 80 && <p className="text-xs mt-2 text-red-700 font-bold"><i className="ph ph-warning"></i> {pctPlafond >= 100 ? 'Plafond dépassé' : 'Plafond bientôt atteint'} : parles-en à ton comptable (passage en société, autre statut).</p>}
                                 </div>
                                 <div className="overflow-x-auto">
                                     <table className="w-full text-sm">
-                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1">Trimestre</th><th className="py-1 text-right">Total encaissé</th><th className="py-1 text-right">Honoraires ≈</th><th className="py-1 text-right">CA (base retenue)</th><th className="py-1 text-right">Impôt estimé ({acc.irRate} %)</th></tr></thead>
+                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1">Trimestre</th><th className="py-1 text-right">Total encaissé</th><th className="py-1 text-right">Ta marge ≈</th><th className="py-1 text-right">CA à déclarer</th><th className="py-1 text-right">Impôt estimé ({acc.irRate} %)</th></tr></thead>
                                         <tbody className="divide-y divide-slate-100">
-                                            {[1, 2, 3, 4].map((q) => { const qs = summarize(ledger.filter((r) => inPeriod(r.date, { kind: 'quarter', year: period.year, quarter: q }))); const b = caBaseValue(qs, acc); return (
-                                                <tr key={q}><td className="py-1.5 font-bold">T{q}</td><td className="py-1.5 text-right">{renderMoney(qs.enc, 'MAD')}</td><td className="py-1.5 text-right">{renderMoney(qs.fees, 'MAD')}</td><td className="py-1.5 text-right font-bold">{renderMoney(b, 'MAD')}</td><td className="py-1.5 text-right font-bold text-amber-700">{renderMoney(b * acc.irRate / 100, 'MAD')}</td></tr>
+                                            {[1, 2, 3, 4].map((q) => { const qs = summarize(ledger.filter((r) => inPeriod(r.date, { kind: 'quarter', year: period.year, quarter: q }))); const b = caBaseValue(qs); return (
+                                                <tr key={q}><td className="py-1.5 font-bold">T{q}</td><td className="py-1.5 text-right">{renderMoney(qs.enc, 'MAD')}</td><td className="py-1.5 text-right">{renderMoney(qs.margin, 'MAD')}</td><td className="py-1.5 text-right font-bold">{renderMoney(b, 'MAD')}</td><td className="py-1.5 text-right font-bold text-amber-700">{renderMoney(b * acc.irRate / 100, 'MAD')}</td></tr>
                                             ); })}
                                         </tbody>
                                     </table>
                                 </div>
-                                <p className="text-[11px] text-slate-500 leading-snug">L’impôt de l’auto-entrepreneur se calcule sur le chiffre d’affaires <strong>encaissé</strong>, déclaré chaque trimestre ; les dépenses ne sont pas déductibles. Les paiements faits directement par tes clients à tes partenaires n’entrent pas dans tes encaissements. Fais valider par ton comptable la base à retenir : les montants reversés aux partenaires (débours) peuvent être traités différemment selon la façon dont ils sont facturés. Honoraires estimés au prorata de chaque commande.</p>
+                                <p className="text-[11px] text-slate-500 leading-snug">L’impôt de l’auto-entrepreneur se calcule sur le chiffre d’affaires <strong>encaissé</strong>, déclaré chaque trimestre ; les dépenses ne sont pas déductibles. Comme tu achètes les prestations à tes partenaires et que tu les revends avec ta marge, ton chiffre d’affaires est le <strong>prix de vente encaissé</strong>, pas seulement ta marge : c’est ce montant qui compte pour l’impôt et le plafond. Les paiements faits directement par tes clients à tes partenaires n’entrent pas dans tes encaissements. À valider avec ton comptable.</p>
                                 {topClients.some(([, v]) => v >= acc.clientThreshold) && <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2"><i className="ph ph-info"></i> Au moins un client dépasse {renderMoney(acc.clientThreshold, 'MAD')} sur l’année : pour un client professionnel, le surplus est soumis à une retenue à la source de 30 % opérée par ce client. À vérifier avec ton comptable.</p>}
                             </div>
 
@@ -7188,19 +7233,20 @@
                                 <h3 className="font-bold text-lg mb-3 flex items-center gap-2"><i className="ph ph-chart-bar text-amber-600"></i> Mois par mois — {period.year}</h3>
                                 <div className="overflow-x-auto">
                                     <table className="w-full text-sm">
-                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1 pr-2">Mois</th><th className="py-1 pr-2 w-1/3"></th><th className="py-1 pr-2 text-right">Encaissé</th><th className="py-1 pr-2 text-right">Partenaires</th><th className="py-1 pr-2 text-right">Dépenses</th><th className="py-1 text-right">Résultat</th></tr></thead>
+                                        <thead><tr className="text-[11px] uppercase text-slate-400 text-left"><th className="py-1 pr-2">Mois</th><th className="py-1 pr-2 w-1/3"></th><th className="py-1 pr-2 text-right">Encaissé</th><th className="py-1 pr-2 text-right">Ta marge ≈</th><th className="py-1 pr-2 text-right">Partenaires</th><th className="py-1 pr-2 text-right">Dépenses</th><th className="py-1 text-right">Résultat</th></tr></thead>
                                         <tbody className="divide-y divide-slate-100">
                                             {monthly.map((x) => (
                                                 <tr key={x.m}>
                                                     <td className="py-1.5 pr-2 font-bold capitalize">{MONTHS_SHORT[x.m - 1]}</td>
                                                     <td className="py-1.5 pr-2"><div className="h-2 rounded bg-emerald-400" style={{ width: (x.enc / maxBar * 100) + '%' }}></div><div className="h-2 rounded bg-red-300 mt-0.5" style={{ width: ((x.reg + x.dep) / maxBar * 100) + '%' }}></div></td>
                                                     <td className="py-1.5 pr-2 text-right">{x.enc ? renderMoney(x.enc, 'MAD') : '—'}</td>
+                                                    <td className="py-1.5 pr-2 text-right text-amber-700">{x.margin ? renderMoney(x.margin, 'MAD') : '—'}</td>
                                                     <td className="py-1.5 pr-2 text-right">{x.reg ? renderMoney(x.reg, 'MAD') : '—'}</td>
                                                     <td className="py-1.5 pr-2 text-right">{x.dep ? renderMoney(x.dep, 'MAD') : '—'}</td>
                                                     <td className={`py-1.5 text-right font-bold ${x.result < 0 ? 'text-red-600' : ''}`}>{x.enc || x.reg || x.dep ? renderMoney(x.result, 'MAD') : '—'}</td>
                                                 </tr>
                                             ))}
-                                            <tr className="font-black"><td className="py-2">Total</td><td></td><td className="py-2 text-right">{renderMoney(ys.enc, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.reg, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.dep, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.result, 'MAD')}</td></tr>
+                                            <tr className="font-black"><td className="py-2">Total</td><td></td><td className="py-2 text-right">{renderMoney(ys.enc, 'MAD')}</td><td className="py-2 text-right text-amber-700">{renderMoney(ys.margin, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.reg, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.dep, 'MAD')}</td><td className="py-2 text-right">{renderMoney(ys.result, 'MAD')}</td></tr>
                                         </tbody>
                                     </table>
                                 </div>
@@ -7287,7 +7333,7 @@
                     {tab === 'export' && (
                         <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-4 max-w-3xl">
                             <h3 className="font-bold text-lg flex items-center gap-2"><i className="ph ph-microsoft-excel-logo text-emerald-600"></i> Export pour le comptable — {periodLabel(period)}</h3>
-                            <p className="text-sm text-slate-600">Un fichier Excel avec 7 onglets : Synthèse, Encaissements, Règlements partenaires, Paiements directs (hors caisse), Dépenses, Factures émises, Déclaration trimestrielle. Choisis la période en haut à droite (mois, trimestre ou année).</p>
+                            <p className="text-sm text-slate-600">Un fichier Excel avec 8 onglets : Synthèse, Encaissements, Règlements partenaires, Paiements directs (hors caisse), Dépenses, Factures émises, Marges par commande, Déclaration trimestrielle. Choisis la période en haut à droite (mois, trimestre ou année).</p>
                             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
                                 <div className="p-3 rounded-xl bg-slate-50 border"><p className="text-[11px] uppercase font-bold text-slate-400">Encaissements</p><p className="font-black">{rows.filter((r) => r.type === 'encaissement').length}</p></div>
                                 <div className="p-3 rounded-xl bg-slate-50 border"><p className="text-[11px] uppercase font-bold text-slate-400">Règlements</p><p className="font-black">{rows.filter((r) => r.type === 'reglement').length}</p></div>
